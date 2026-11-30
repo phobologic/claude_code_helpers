@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""
+Usage: pdf-read [--cache DIR] [--config FILE] [--strip REGEX ...] <command> <book> ...
+
+Read sections of large, complex-layout PDFs (rulebooks, manuals) cleanly.
+
+  index   <book> [--force]          copy the PDF into the cache and index it
+  info    <book>                    pages, outline, labels, repeated lines, sections
+  toc     <book> [term]             outline entries with PDF page ranges and labels
+  search  <book> <term> [--regex] [--limit N]
+                                    pages that match, with label, section and snippet
+  pages   <book> <from> [to] [--label]
+                                    reading text, one marked block per page
+  render  <book> <from> [to] [--label] [--dpi N]
+                                    PNG of each page, paths printed
+  section list <book>
+  section get  <book> <slug>
+  section put  <book> <slug> <file|->
+  section path <book> <slug>
+
+<book> is a path to a PDF, or an alias from the config file. Page numbers are
+1-based PDF pages; with --label, <from> and <to> are printed page labels instead
+(B12, or 12 where the book has no labels and the footer number was read).
+
+Every command indexes the book first when it has not been indexed, the source
+PDF changed (size or mtime), or the strip patterns changed.
+
+Cache: --cache, then $PDF_READ_CACHE, then ~/.cache/pdf-read. The cache root gets
+a .gitignore holding `*`, so a cache inside a repo is never committed.
+
+Config: --config, then $PDF_READ_CONFIG. JSON:
+  {"strip": ["regex", ...],
+   "books": {"alias": {"path": "/abs/file.pdf", "strip": ["regex", ...]}}}
+Strip patterns are removed from every line of saved text; a line that held only
+matched text is dropped. Use them for watermarks and running headers.
+"""
+
+import argparse
+import errno
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+INDEX_VERSION = 4
+HELPER = Path(__file__).resolve().parent.parent / "skills" / "pdf-read" / "pdfkit.swift"
+SF_DATALESS = 0x40000000  # macOS: a cloud placeholder whose bytes are not on disk
+
+# Short words that are real English; anything else 1-2 letters long is a sign
+# of letter-by-letter scrambling.
+SHORT_WORDS = {
+    "a", "i", "an", "am", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it",
+    "me", "my", "no", "of", "on", "or", "so", "to", "up", "us", "we", "ok", "vs", "oh",
+}
+
+
+class Fail(Exception):
+    pass
+
+
+def note(msg):
+    print(f"pdf-read: {msg}", file=sys.stderr)
+
+
+# ---------- config and cache ----------
+
+
+def load_config(path):
+    path = path or os.environ.get("PDF_READ_CONFIG")
+    if not path:
+        return {}
+    try:
+        with open(os.path.expanduser(path)) as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        raise Fail(f"cannot read config {path}: {e}")
+
+
+def cache_root(arg):
+    root = Path(os.path.expanduser(arg or os.environ.get("PDF_READ_CACHE") or "~/.cache/pdf-read"))
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        ignore = root / ".gitignore"
+        if not ignore.exists():
+            ignore.write_text("*\n")
+    except OSError as e:
+        raise Fail(f"cannot use cache {root} ({e.strerror}); pass --cache or set PDF_READ_CACHE "
+                   f"to a writable directory")
+    return root
+
+
+def resolve_book(name, config):
+    books = config.get("books", {})
+    if name in books:
+        entry = books[name]
+        path = os.path.expanduser(entry["path"])
+        return os.path.realpath(path), list(entry.get("strip", []))
+    if os.path.exists(name):
+        return os.path.realpath(name), []
+    aliases = ", ".join(sorted(books)) or "none configured"
+    raise Fail(f"{name}: no such file, and not a book alias (aliases: {aliases})")
+
+
+def book_key(src):
+    stem = re.sub(r"[^A-Za-z0-9]+", "-", Path(src).stem).strip("-").lower()[:40] or "book"
+    return f"{stem}-{hashlib.sha1(src.encode()).hexdigest()[:8]}"
+
+
+# ---------- text helpers ----------
+
+
+def compile_strip(patterns):
+    try:
+        return [re.compile(p) for p in patterns]
+    except re.error as e:
+        raise Fail(f"bad strip pattern: {e}")
+
+
+def strip_text(text, rxs):
+    if not rxs:
+        return text
+    out = []
+    for line in text.split("\n"):
+        new = line
+        for rx in rxs:
+            new = rx.sub("", new)
+        if line.strip() and not new.strip():
+            continue
+        out.append(new.rstrip())
+    return "\n".join(out)
+
+
+_DICT = None
+DICT_PATHS = ("/usr/share/dict/words", "/usr/dict/words")
+SUFFIXES = ("'s", "’s", "ies", "es", "s", "ed", "ing", "ly", "er", "est", "ness", "ment", "ful", "able")
+WINDOW = 8  # a page is suspect when RUN of any WINDOW consecutive lines hold a non-word
+RUN = 4
+
+
+def dictionary():
+    global _DICT
+    if _DICT is None:
+        _DICT = set()
+        for p in DICT_PATHS:
+            if os.path.exists(p):
+                with open(p, errors="ignore") as f:
+                    _DICT = {w.strip().lower() for w in f}
+                break
+    return _DICT
+
+
+def is_word(w, words):
+    if w in words or w in SHORT_WORDS:
+        return True
+    for suf in SUFFIXES:
+        if w.endswith(suf) and len(w) - len(suf) >= 2:
+            stem = w[: -len(suf)]
+            if stem in words or stem + "e" in words or stem + "y" in words or (
+                    len(stem) > 2 and stem[-1] == stem[-2] and stem[:-1] in words):
+                return True
+    return False
+
+
+def scramble_run(text):
+    """Most lines holding a lowercase non-word within any WINDOW consecutive lines.
+
+    Sidebars that pdftotext scrambles come out as a block of lines spliced
+    mid-word ("hen the river flo", "ods, the ferry stopsrunning"), though some spliced lines
+    happen to be all real words, so this counts density rather than an unbroken
+    run. Ordinary prose rarely has a rare word on half the lines of a stretch.
+    Capitalised words are skipped, since names and game terms are not in the
+    dictionary. Without a dictionary file this returns 0 and no page is flagged.
+    """
+    words = dictionary()
+    if not words:
+        return 0
+    marks = []
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        toks = re.findall(r"[A-Za-z’']+", line.rstrip("-"))
+        marks.append(any(t[0].islower() and not is_word(t.lower().strip("’'"), words) for t in toks))
+    return max((sum(marks[i:i + WINDOW]) for i in range(max(1, len(marks) - WINDOW + 1))), default=0)
+
+
+def is_suspect(text):
+    run_len = scramble_run(text)
+    return run_len >= RUN, run_len
+
+
+def footer_labels(texts):
+    """Printed page numbers read from bare-number lines, for books without PDF labels.
+
+    A page's label is set only where a bare number on the page fits the running
+    offset from PDF page to printed page, or starts a new one (a new chapter's
+    numbering). Pages between two read pages with the same offset are filled in.
+    """
+    n = len(texts)
+    offsets = [None] * n
+    current = None
+    for i, t in enumerate(texts):
+        nums = {int(l.strip()) for l in t.split("\n") if re.fullmatch(r"\s*\d{1,4}\s*", l)}
+        cands = {(i + 1) - v for v in nums if 0 < v <= i + 1 + 2000}
+        if not cands:
+            continue
+        if current in cands:
+            offsets[i] = current
+        elif len(cands) == 1:
+            current = offsets[i] = cands.pop()
+    last = None
+    for i in range(n):
+        if offsets[i] is None:
+            continue
+        if last is not None and offsets[last] == offsets[i]:
+            for j in range(last + 1, i):
+                offsets[j] = offsets[i]
+        last = i
+    return [str((i + 1) - o) if o is not None else None for i, o in enumerate(offsets)]
+
+
+def repeated_lines(*sources, top=10):
+    """Lines found on many pages: watermarks and running headers worth a strip pattern.
+
+    Each source is one text per page. pdftotext and PDFKit break lines
+    differently, so a watermark that a pattern strips from one can survive in
+    the other; checking both shows it either way.
+    """
+    n = len(sources[0])
+    if n < 4:
+        return []
+    counts = Counter()
+    for texts in sources:
+        per = Counter()
+        for t in texts:
+            per.update({l.strip() for l in t.split("\n") if len(l.strip()) > 3 and not l.strip().isdigit()})
+        for line, c in per.items():
+            counts[line] = max(counts[line], c)
+    floor = max(3, int(n * 0.3))
+    return [{"line": l, "pages": c} for l, c in counts.most_common(top) if c >= floor]
+
+
+# ---------- indexing ----------
+
+
+def run(cmd, what):
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise Fail(f"{cmd[0]} not found; {what} needs it (poppler: brew install poppler)")
+    if out.returncode != 0:
+        raise Fail(f"{what} failed: {out.stderr.strip()[:500]}")
+    return out.stdout
+
+
+def copy_source(src, dest):
+    st = os.stat(src)
+    dataless = bool(getattr(st, "st_flags", 0) & SF_DATALESS)
+    tmp = dest.with_suffix(".part")
+    try:
+        shutil.copyfile(src, tmp)
+    except OSError as e:
+        tmp.unlink(missing_ok=True)
+        if dataless or e.errno == errno.EDEADLK:
+            raise Fail(f"{src} is a cloud placeholder whose contents are not downloaded, and reading it "
+                       f"failed ({e.strerror}). Make it available offline in Finder, or run this outside "
+                       f"the sandbox, then retry.")
+        raise Fail(f"cannot copy {src}: {e}")
+    if os.path.getsize(tmp) != st.st_size:
+        tmp.unlink(missing_ok=True)
+        raise Fail(f"{src} copied short (cloud file still downloading?); retry")
+    os.replace(tmp, dest)
+
+
+def build_index(src, bdir, patterns):
+    st = os.stat(src)
+    bdir.mkdir(parents=True, exist_ok=True)
+    pdf = bdir / "source.pdf"
+    meta_path = bdir / "meta.json"
+    old = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+    if not pdf.exists() or old.get("size") != st.st_size or old.get("mtime") != st.st_mtime:
+        note(f"copying {src} into the cache")
+        copy_source(src, pdf)
+        shutil.rmtree(bdir / "renders", ignore_errors=True)
+
+    rxs = compile_strip(patterns)
+    if not HELPER.exists():
+        raise Fail(f"PDFKit helper missing at {HELPER}")
+    kit = json.loads(run(["swift", str(HELPER), str(pdf)], "PDFKit helper (swift)"))
+    reading = run(["pdftotext", str(pdf), "-"], "pdftotext").split("\f")
+    n = kit["pages"]
+    reading = (reading + [""] * n)[:n]
+
+    reading = [strip_text(t, rxs) for t in reading]
+    search = [strip_text(t, rxs) for t in kit["text"]]
+
+    for name, texts in (("text", reading), ("search", search)):
+        d = bdir / name
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir()
+        for i, t in enumerate(texts):
+            (d / f"{i + 1:04d}.txt").write_text(t)
+
+    labels = kit["labels"]
+    if all(l == str(i + 1) for i, l in enumerate(labels)):
+        labels, label_source = footer_labels(reading), "footer"
+    else:
+        label_source = "pdf"
+
+    suspect = [i + 1 for i, t in enumerate(reading) if is_suspect(t)[0]]
+    meta = {
+        "version": INDEX_VERSION,
+        "source": src,
+        "size": st.st_size,
+        "mtime": st.st_mtime,
+        "pages": n,
+        "labels": labels,
+        "label_source": label_source,
+        "strip": patterns,
+        "repeated": repeated_lines(reading, search),
+        "suspect": suspect,
+        "indexed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    (bdir / "toc.json").write_text(json.dumps(kit["outline"], indent=2) + "\n")
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+    note(f"indexed {n} pages, {len(kit['outline'])} outline entries, labels from {label_source}")
+    return meta
+
+
+def open_book(args, force=False):
+    config = load_config(args.config)
+    src, book_strip = resolve_book(args.book, config)
+    patterns = list(config.get("strip", [])) + book_strip + list(args.strip or [])
+    bdir = cache_root(args.cache) / "books" / book_key(src)
+    meta_path = bdir / "meta.json"
+    meta = json.loads(meta_path.read_text()) if meta_path.exists() else None
+    st = os.stat(src)
+    stale = (
+        meta is None
+        or meta.get("version") != INDEX_VERSION
+        or meta.get("size") != st.st_size
+        or meta.get("mtime") != st.st_mtime
+        or meta.get("strip") != patterns
+        or not (bdir / "source.pdf").exists()
+    )
+    if force or stale:
+        meta = build_index(src, bdir, patterns)
+    toc = json.loads((bdir / "toc.json").read_text())
+    return Book(bdir, meta, toc)
+
+
+class Book:
+    def __init__(self, bdir, meta, toc):
+        self.dir, self.meta, self.toc = bdir, meta, toc
+        self.n = meta["pages"]
+
+    def label(self, page):
+        l = self.meta["labels"][page - 1]
+        return l if l is not None else "?"
+
+    def text(self, page, kind="text"):
+        return (self.dir / kind / f"{page:04d}.txt").read_text()
+
+    def page_for(self, value, by_label):
+        if by_label:
+            hits = [i + 1 for i, l in enumerate(self.meta["labels"]) if l == value]
+            if not hits:
+                raise Fail(f"no page labelled {value!r}")
+            if len(hits) > 1:
+                raise Fail(f"label {value!r} is on several pages ({', '.join(map(str, hits))}); use PDF pages")
+            return hits[0]
+        try:
+            p = int(value)
+        except ValueError:
+            raise Fail(f"{value!r} is not a page number (use --label for printed labels)")
+        if not 1 <= p <= self.n:
+            raise Fail(f"page {p} is out of range 1-{self.n}")
+        return p
+
+    def span(self, args):
+        a = self.page_for(args.start, args.label)
+        b = self.page_for(args.end, args.label) if args.end else a
+        if b < a:
+            raise Fail(f"range ends before it starts ({a}-{b})")
+        return a, b
+
+    def ranges(self):
+        """Each outline entry with the last page before the next entry at its depth or shallower."""
+        out = []
+        for k, e in enumerate(self.toc):
+            if e["page"] is None:
+                continue
+            end = self.n
+            for f in self.toc[k + 1:]:
+                if f["depth"] <= e["depth"] and f["page"] is not None:
+                    end = max(e["page"], f["page"] - 1) if f["page"] > e["page"] else e["page"]
+                    break
+            out.append({**e, "end": end})
+        return out
+
+    def section_of(self, page):
+        best = None
+        for e in self.ranges():
+            if e["page"] <= page <= e["end"] and (best is None or e["depth"] >= best["depth"]):
+                best = e
+        return best["title"] if best else None
+
+
+# ---------- commands ----------
+
+
+def cmd_index(args):
+    book = open_book(args, force=args.force)
+    cmd_info(args, book)
+
+
+def cmd_info(args, book=None):
+    book = book or open_book(args)
+    m = book.meta
+    real = sum(1 for l in m["labels"] if l is not None)
+    print(f"source:   {m['source']}")
+    print(f"cache:    {book.dir}")
+    print(f"pages:    {m['pages']}")
+    print(f"outline:  {len(book.toc)} entries" + ("" if book.toc else " (none: use search, or read a short file whole)"))
+    if m["label_source"] == "pdf":
+        print(f"labels:   from the PDF, {m['labels'][0]} .. {m['labels'][-1]}")
+    else:
+        print(f"labels:   read from footer numbers on {real} of {m['pages']} pages")
+    print(f"strip:    {len(m['strip'])} pattern(s)")
+    print(f"suspect:  {len(m['suspect'])} page(s) look scrambled")
+    if m["repeated"]:
+        print("repeated lines (watermarks or running headers; add a strip pattern to drop them):")
+        for r in m["repeated"]:
+            print(f"  {r['pages']:4d}  {r['line'][:100]}")
+    secs = sorted((book.dir / "sections").glob("*.md")) if (book.dir / "sections").exists() else []
+    print(f"sections: {len(secs)} cleaned" + (": " + ", ".join(s.stem for s in secs) if secs else ""))
+
+
+def cmd_toc(args):
+    book = open_book(args)
+    entries = book.ranges()
+    if not book.toc:
+        print("no outline; use `pdf-read search`")
+        return
+    # With a term, each match is printed flat with its ancestors' titles, since
+    # indenting a filtered list would suggest parents that aren't shown.
+    path = []
+    for e in entries:
+        path = path[:e["depth"]] + [e["title"]]
+        span = f"{e['page']}" if e["end"] == e["page"] else f"{e['page']}-{e['end']}"
+        lab = f"{book.label(e['page'])}-{book.label(e['end'])}" if e["end"] != e["page"] else book.label(e["page"])
+        if args.term:
+            if args.term.lower() in e["title"].lower():
+                print(f"{' > '.join(path)}  [pdf {span}, label {lab}]")
+        else:
+            print(f"{'  ' * e['depth']}{e['title']}  [pdf {span}, label {lab}]")
+
+
+def cmd_search(args):
+    book = open_book(args)
+    flags = re.IGNORECASE
+    try:
+        rx = re.compile(args.term if args.regex else re.escape(args.term), flags)
+    except re.error as e:
+        raise Fail(f"bad regex: {e}")
+    hits = 0
+    for p in range(1, book.n + 1):
+        found = None
+        for kind in ("search", "text"):
+            t = re.sub(r"\s+", " ", book.text(p, kind))
+            m = rx.search(t)
+            if m:
+                found = t[max(0, m.start() - 70):m.end() + 70]
+                break
+        if found is None:
+            continue
+        sec = book.section_of(p)
+        print(f"p{p} ({book.label(p)})" + (f" [{sec}]" if sec else "") + f": ...{found.strip()}...")
+        hits += 1
+        if hits >= args.limit:
+            print(f"(stopped at {args.limit} pages; --limit raises it)")
+            break
+    if not hits:
+        print("no matches")
+
+
+def cmd_pages(args):
+    book = open_book(args)
+    a, b = book.span(args)
+    for p in range(a, b + 1):
+        t = book.text(p)
+        bad, run_len = is_suspect(t)
+        flag = f" [suspect: {run_len} of {WINDOW} lines with broken words; check the render]" if bad else ""
+        print(f"===== page {p} (label {book.label(p)}){flag} =====")
+        print(t.strip("\n"))
+
+
+def cmd_render(args):
+    book = open_book(args)
+    a, b = book.span(args)
+    d = book.dir / "renders"
+    d.mkdir(exist_ok=True)
+    for p in range(a, b + 1):
+        out = d / f"p{p:04d}-r{args.dpi}"
+        png = out.with_suffix(".png")
+        if not png.exists():
+            run(["pdftoppm", "-png", "-r", str(args.dpi), "-f", str(p), "-l", str(p), "-singlefile",
+                 str(book.dir / "source.pdf"), str(out)], "pdftoppm")
+        print(png)
+
+
+SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,80}")
+
+
+def cmd_section(args):
+    book = open_book(args)
+    d = book.dir / "sections"
+    if args.action == "list":
+        secs = sorted(d.glob("*.md")) if d.exists() else []
+        for s in secs:
+            print(f"{s.stem}  ({time.strftime('%Y-%m-%d', time.localtime(s.stat().st_mtime))})")
+        if not secs:
+            print("no cleaned sections yet")
+        return
+    if not args.slug or not SLUG.fullmatch(args.slug):
+        raise Fail("section needs a slug: lowercase letters, digits and hyphens")
+    path = d / f"{args.slug}.md"
+    if args.action == "path":
+        print(path)
+    elif args.action == "get":
+        if not path.exists():
+            raise Fail(f"no cleaned section {args.slug!r}")
+        sys.stdout.write(path.read_text())
+    elif args.action == "put":
+        if not args.file:
+            raise Fail("section put needs a file, or - for stdin")
+        body = sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
+        body = strip_text(body, compile_strip(book.meta["strip"]))
+        d.mkdir(exist_ok=True)
+        path.write_text(body)
+        print(path)
+
+
+def main():
+    # The options work before or after the command. The command's copies default
+    # to SUPPRESS so they never overwrite a value given before it.
+    top = argparse.ArgumentParser(add_help=False)
+    top.add_argument("--cache")
+    top.add_argument("--config")
+    top.add_argument("--strip", action="append", metavar="REGEX")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--cache", default=argparse.SUPPRESS)
+    common.add_argument("--config", default=argparse.SUPPRESS)
+    common.add_argument("--strip", action="append", metavar="REGEX", default=argparse.SUPPRESS)
+    p = argparse.ArgumentParser(prog="pdf-read", parents=[top], description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("index", parents=[common])
+    s.add_argument("book")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_index)
+
+    s = sub.add_parser("info", parents=[common])
+    s.add_argument("book")
+    s.set_defaults(fn=cmd_info)
+
+    s = sub.add_parser("toc", parents=[common])
+    s.add_argument("book")
+    s.add_argument("term", nargs="?")
+    s.set_defaults(fn=cmd_toc)
+
+    s = sub.add_parser("search", parents=[common])
+    s.add_argument("book")
+    s.add_argument("term")
+    s.add_argument("--regex", action="store_true")
+    s.add_argument("--limit", type=int, default=40)
+    s.set_defaults(fn=cmd_search)
+
+    for name, fn in (("pages", cmd_pages), ("render", cmd_render)):
+        s = sub.add_parser(name, parents=[common])
+        s.add_argument("book")
+        s.add_argument("start")
+        s.add_argument("end", nargs="?")
+        s.add_argument("--label", action="store_true")
+        if name == "render":
+            s.add_argument("--dpi", type=int, default=60)
+        s.set_defaults(fn=fn)
+
+    s = sub.add_parser("section", parents=[common])
+    s.add_argument("action", choices=["list", "get", "put", "path"])
+    s.add_argument("book")
+    s.add_argument("slug", nargs="?")
+    s.add_argument("file", nargs="?")
+    s.set_defaults(fn=cmd_section)
+
+    args = p.parse_args()
+    try:
+        args.fn(args)
+    except Fail as e:
+        note(str(e))
+        sys.exit(1)
+    except BrokenPipeError:
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

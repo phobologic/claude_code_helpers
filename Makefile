@@ -19,3 +19,4 @@ test:
 	python3 tests/run-tickets-plan.test.py
 	python3 tests/run-tickets-scripts.test.py
 	python3 tests/wrap-epic-plan.test.py
+	python3 tests/pdf-read.test.py

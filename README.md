@@ -7,7 +7,7 @@ ticket runner, language plugins, tool rules, and working style rules for `~/.cla
 
 | Directory / File | Purpose |
 |-----------------|---------|
-| `skills/` | Global skills: `/spec`, `/run-tickets`, `/run-status`, `/analyze-runs`, `/wrap-epic`, `/review`, `/design-sprint`, `/playwright-explore`, `/epic-tree`, `/ticket-triage`, `/setup-python-project`, `/setup-js-project`, `/setup-go-project`, `/use-railway`, `/use-sqlalchemy`, `/load-shared-rule` |
+| `skills/` | Global skills: `/spec`, `/run-tickets`, `/run-status`, `/analyze-runs`, `/wrap-epic`, `/review`, `/design-sprint`, `/playwright-explore`, `/epic-tree`, `/ticket-triage`, `/setup-python-project`, `/setup-js-project`, `/setup-go-project`, `/use-railway`, `/use-sqlalchemy`, `/load-shared-rule`, `/pdf-read` |
 | `workflows/` | Saved Claude Code workflow scripts: `run-tickets` (launched by `/run-tickets`) |
 | `agents/` | Sub-agents: spec-critic (plan review for `/spec`), run-tickets workflow (ticket-implementer, ticket-verifier, ticket-reviewer), and design-sprint (design-designer, design-evaluator) |
 | `languages/` | Per-language Claude Code plugins (Go, Python, JS/SvelteKit) — auto-formatting hooks + coding rules |
@@ -16,7 +16,7 @@ ticket runner, language plugins, tool rules, and working style rules for `~/.cla
 | `optional_rules/` | Shared opt-in rules, wired into a project with `/load-shared-rule` |
 | `tools/` | Per-tool rule files (Railway, SQLAlchemy) — loaded via `.claude/rules/` symlinks |
 | `bin/` | Utility scripts: tk plugins (`tk-show-multi`, `tk-epic-status`, `tk-triage`, `tk-set`, `tk-backlog`) and `git-auto-commit.sh` |
-| `tests/` | Dependency-free tests for the `run-tickets-engine` workflow script (run in Node with fake agents), `bin/run-tickets-plan`, `bin/run-tickets-setup` and `bin/run-tickets-finish`, `bin/run-tickets-gates`, and `bin/wrap-epic-plan` |
+| `tests/` | Dependency-free tests for the `run-tickets-engine` workflow script (run in Node with fake agents), `bin/run-tickets-plan`, `bin/run-tickets-setup` and `bin/run-tickets-finish`, `bin/run-tickets-gates`, `bin/wrap-epic-plan`, and `bin/pdf-read` (on small PDFs the test writes; needs poppler and swift) |
 | `CLAUDE.dev.md` | Global rules for development machines (testing, tk, living document), loaded as `~/.claude/rules/dev.md` |
 | `install.sh` | Links the chosen toolkit (`base` or `dev`) into `~/.claude/` and `~/.local/bin/`, and registers the mods |
 | `Makefile` | `make install`, `make update`, `make test` |
@@ -106,6 +106,7 @@ Skills are invoked with `/skill-name` in Claude Code. After `make install` with 
 | `/use-sqlalchemy` | Symlink SQLAlchemy/Alembic rules into the current project |
 | `/load-shared-rule <name>` | Wire a shared opt-in rule from `~/.claude/optional_rules/` into the current project's `.claude/rules/` |
 | `/ticket-triage` | Filter, sort, and review open tickets — use instead of inline Python/jq |
+| `/pdf-read <book> [section or term]` | Read sections of large, complex-layout PDF books (rulebooks, manuals) as clean Markdown, cached for reuse. `bin/pdf-read` indexes the book once (outline, page labels, search text), and the skill pairs pdftotext with page renders to fix sidebars and column order. Book aliases and watermark patterns come from a wrapper's config file. macOS (PDFKit) plus poppler |
 
 ## Common Workflows
 
