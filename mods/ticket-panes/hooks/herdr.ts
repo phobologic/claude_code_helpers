@@ -5,37 +5,50 @@ import { role } from './role'
 import { recordedSession } from './sessions'
 import { ticketsDir } from './tickets'
 
-// herdr's side of a main session in herdr (R4): the side-pane record, and starting and ending the
-// Claude agent in the side pane; and, for the side session itself, closing its panes as it ends
-// (`closeOwnPanes`). It holds the mod's one herdr runner, `herdr`, and its answer
-// readers `field` and `text`: route.ts, switch.ts and activity.ts call herdr through them too, so
-// every file reads the same answer the same way. Every herdr call goes through `$.process.run`
-// with a timeout of its own. herdr answers JSON on stdout (`{ result }`), and on failure exits 1
-// with `{ error: { code, message } }` on stderr.
+// Herdr's side of a main session in Herdr (R4): the side-pane record, and starting and ending the
+// Claude agent in the side pane; and, for the side session itself, closing its activity pane as it
+// ends (`closeOwnPanes`). Herdr is two programs: herdr-core (`hc`), which runs terminals and
+// reports each one's state, and herdr-app, the window that shows them in panes. This file holds
+// the mod's one runner for each, `hc` and `app`, and their answer readers `field` and `text`:
+// route.ts, switch.ts and activity.ts call Herdr through them too, so every file reads the same
+// answer the same way. Every call goes through `$.process.run` with a timeout of its own.
+// - `hc <args> --json` answers JSON on stdout, and on failure exits non-zero (3: not found) with
+//   `{ error: { kind, message } }` on stderr.
+// - `herdr-app ls` and `herdr-app do <command> <json>` answer JSON on stdout, and on failure exit 1
+//   with `{ error: "<message>" }` on stdout.
+// A pane runs its program directly (no shell around it), so a pane whose program ends closes by
+// itself: the side pane when its Claude exits, the activity pane when its watch stops.
 
-// How long a herdr call may run. `agent wait` waits up to 10 s of its own and `agent start` up to
-// 30 s, so each gets more than that.
-const HERDR_MS = 10_000
+// How long a call may run. `hc wait` for a starting agent waits up to 30 s of its own, and the
+// exit's `hc wait` up to 10 s, so each gets more than that.
+const CALL_MS = 10_000
 const WAIT_MS = 15_000
 const START_MS = 45_000
-// After `/exit`: how many times the pane's foreground is checked for `claude`, and the wait
-// between two checks. Nine waits at most, so 4.5 s of the hook's own time (E5, K6).
+// After `/exit`: how many times the terminal is checked for having ended, and the wait between two
+// checks. Nine waits at most, so 4.5 s of the hook's own time (E5, K6).
 const EXIT_CHECKS = 10
 const EXIT_CHECK_GAP_MS = 500
-// What `agent start` fails with when Claude starts on a question (folder trust, say).
-const NOT_READY = 'agent_not_ready'
-// The side pane's share of the main pane's width when it splits off. herdr's `pane split
-// --ratio` is the share the pane being split keeps (checked live, herdr 0.9.4), so the split
-// passes the rest.
+// `/exit` and Enter, as `hc keys` names them (checked live, hc 0.1.23).
+const EXIT_KEYS = ['/', 'e', 'x', 'i', 't', 'enter']
+// The side pane's share of the tab's width, and the fewest columns it is cut to. herdr-app's split
+// halves the pane and takes no ratio, and its resize moves a border by pixels while hc reports
+// columns: so the border moves PROBE_PX, the columns that moved give the pixels per column, and it
+// moves the rest of the way (as myhome's task-board mod does).
 const SIDE_PANE_SHARE = 0.3
-const SPLIT_RATIO = String(1 - SIDE_PANE_SHARE)
-// Each herdr call the side session makes as it ends. The whole `session.end` chain shares one
-// short bound (1.5 s by default), and the side pane's own close comes last, so the calls before
-// it must leave it room.
+const MIN_COLS = 44
+const PROBE_PX = 120
+// Columns as the core reports them lag a split or a resize: they are read until both terminals
+// show the same widths twice running, at most COL_READS times, COL_GAP_MS apart.
+const COL_READS = 20
+const COL_GAP_MS = 60
+// Each call the side session makes as it ends. The whole `session.end` chain shares one short
+// bound (1.5 s by default).
 const END_MS = 400
+// The label that names a side agent's terminal (E3); `hc ls --label` finds it by this.
+export const AGENT_LABEL = 'ticket-panes.agent'
 
-// The side-pane record (E9), kept in `$.store` under `side:<the main session's pane>`: the side
-// pane with the terminal it had when recorded, its agent's name and, while there is one, the
+// The side-pane record (E9), kept in `$.store` under `side:<the main session's hc terminal>`: the
+// side pane with the terminal it shows, its agent's name and, while there is one, the
 // run-activity pane below it with its terminal and the ticket it shows.
 export type SideRecord = {
   ticketId: string
@@ -47,7 +60,7 @@ export type SideRecord = {
   activityTicketId?: string
 }
 
-// The record as `readSide` found it in herdr: the parts no longer ours dropped, and whether the
+// The record as `readSide` found it in Herdr: the parts no longer ours dropped, and whether the
 // side agent is live in its pane.
 export type Side = SideRecord & { sideAgentLive: boolean }
 
@@ -55,7 +68,7 @@ export type Side = SideRecord & { sideAgentLive: boolean }
 export type Launched = { paneId: string; waiting?: boolean }
 
 // Opening the side pane failed at `step` (`pane split`, `agent start`, ...); the message names the
-// step and what herdr said.
+// step and what Herdr said.
 export class SidePaneError extends Error {
   readonly step: string
 
@@ -66,18 +79,16 @@ export class SidePaneError extends Error {
   }
 }
 
-type Pane = { paneId: string; terminalId: string }
+export type Pane = { paneId: string; terminalId: string }
 type Activity = Required<Pick<SideRecord, 'activityPaneId' | 'activityTerminalId' | 'activityTicketId'>>
-// Where a side pane splits from, the folder it starts in, and its `--env` arguments.
-type Split = { from: string; cwd: string; env: string[] }
-// A herdr call's answer: its result, or the code herdr gave (when it gave one) and why it failed.
-// A failed call has no result, so a reader of one finds nothing there.
+// A call's answer: its result, or the code it gave (when it gave one) and why it failed. A failed
+// call has no result, so a reader of one finds nothing there.
 export type Ran = { isOk: true; result: unknown } | { isOk: false; result?: undefined; code?: string; reason: string }
 
 const SIDE_FIELDS = ['ticketId', 'paneId', 'paneTerminalId', 'agentName'] as const
 const ACTIVITY_FIELDS = ['activityPaneId', 'activityTerminalId', 'activityTicketId'] as const
 
-// ---------- reading herdr's answers ----------
+// ---------- reading answers ----------
 
 // `value[key]` when `value` is an object, else undefined.
 export function field(value: unknown, key: string): unknown {
@@ -106,72 +117,138 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-// Runs `herdr <args>` with a timeout of `timeoutMs` (10 s unless given), and gives its answer.
-export async function herdr($: EngineInterface, args: readonly string[], timeoutMs: number = HERDR_MS): Promise<Ran> {
-  let out: ProcessRunResult
+async function runOf($: EngineInterface, argv: string[], timeoutMs: number): Promise<ProcessRunResult | string> {
   try {
-    out = await $.process.run(['herdr', ...args], { timeoutMs })
+    return await $.process.run(argv, { timeoutMs })
   } catch (error) {
-    return { isOk: false, reason: messageOf(error) } // herdr is missing, or ran past its time
+    return messageOf(error) // the program is missing, or ran past its time
   }
-  if (out.exitCode === 0) return { isOk: true, result: field(parsed(out.stdout), 'result') }
-  // herdr's own error, or a usage line (exit status 2) when it could not read the command.
+}
+
+// Runs `hc <args> --json` with a timeout of `timeoutMs` (10 s unless given), and gives its answer:
+// the whole JSON it printed as the result, or its error's kind as the code.
+export async function hc($: EngineInterface, args: readonly string[], timeoutMs: number = CALL_MS): Promise<Ran> {
+  const out = await runOf($, ['hc', ...args, '--json'], timeoutMs)
+  if (typeof out === 'string') return { isOk: false, reason: out }
+  if (out.exitCode === 0) return { isOk: true, result: parsed(out.stdout) }
   const error = field(parsed(out.stderr), 'error')
   const reason = text(error, 'message') ?? (firstLine(out.stderr) || `exit status ${out.exitCode}`)
-  return { isOk: false, code: text(error, 'code'), reason }
+  return { isOk: false, code: text(error, 'kind'), reason }
 }
 
-// Closes a pane as best it can: when the close fails (the pane is already gone, say) there is
-// nothing more to do.
-export async function closePane($: EngineInterface, paneId: string, timeoutMs: number = HERDR_MS): Promise<void> {
-  await herdr($, ['pane', 'close', paneId], timeoutMs)
+// Runs `herdr-app <args>` with a timeout of `timeoutMs` (10 s unless given), and gives its answer.
+export async function app($: EngineInterface, args: readonly string[], timeoutMs: number = CALL_MS): Promise<Ran> {
+  const out = await runOf($, ['herdr-app', ...args], timeoutMs)
+  if (typeof out === 'string') return { isOk: false, reason: out }
+  const answer = parsed(out.stdout)
+  const error = text(answer, 'error')
+  if (out.exitCode === 0 && error === undefined) return { isOk: true, result: answer }
+  return { isOk: false, reason: error ?? (firstLine(out.stderr) || firstLine(out.stdout) || `exit status ${out.exitCode}`) }
 }
 
-// What a look in herdr found: `yes`, `no`, or, when herdr gave no answer of its own (the call
-// rejected or timed out, failed with another code, or printed no JSON naming what was asked), the
+// Runs one herdr-app command, its arguments as one JSON object.
+export async function appDo($: EngineInterface, command: string, args: Record<string, unknown>, timeoutMs?: number): Promise<Ran> {
+  return app($, ['do', command, JSON.stringify(args)], timeoutMs)
+}
+
+// Closes a pane, which ends its terminal, as best it can: when the close fails (the pane is
+// already gone, say) there is nothing more to do.
+export async function closePane($: EngineInterface, paneId: string, timeoutMs: number = CALL_MS): Promise<void> {
+  await appDo($, 'pane.close', { pane: paneId }, timeoutMs)
+}
+
+// ---------- the window ----------
+
+// Which pane shows each terminal in the window, by `herdr-app ls`, or the SidePaneError naming why
+// it could not be read (the window is closed, say).
+export async function layout($: EngineInterface, timeoutMs: number = CALL_MS): Promise<Map<string, string> | SidePaneError> {
+  const ran = await app($, ['ls'], timeoutMs)
+  if (!ran.isOk) return new SidePaneError('herdr-app ls', ran.reason)
+  const spaces = field(ran.result, 'spaces')
+  if (!Array.isArray(spaces)) return new SidePaneError('herdr-app ls', 'herdr-app gave no answer it could read')
+  const panes = new Map<string, string>()
+  for (const space of spaces) {
+    const tabs = field(space, 'tabs')
+    for (const tab of Array.isArray(tabs) ? tabs : []) {
+      const terminals = field(tab, 'terminals')
+      for (const entry of Array.isArray(terminals) ? terminals : []) {
+        const terminal = text(entry, 'terminal')
+        const pane = text(entry, 'pane')
+        if (terminal !== undefined && pane !== undefined) panes.set(terminal, pane)
+      }
+    }
+  }
+  return panes
+}
+
+// Whether the window shows `terminal` in a pane. A session whose terminal no window shows (the
+// window is closed, the terminal is only attached with `hc attach`, or it runs on a machine with
+// no herdr-app) is outside Herdr for the side pane (D9): a click opens the read-only pane quietly.
+export async function isShown($: EngineInterface, terminal: string): Promise<boolean> {
+  const panes = await layout($)
+  return !(panes instanceof SidePaneError) && panes.has(terminal)
+}
+
+// The pane showing `terminal`, or undefined when no pane does. Throws the layout's SidePaneError.
+export async function paneOf($: EngineInterface, terminal: string): Promise<string | undefined> {
+  const panes = await layout($)
+  if (panes instanceof SidePaneError) throw panes
+  return panes.get(terminal)
+}
+
+// ---------- looks ----------
+
+// What a look in Herdr found: `yes`, `no`, or, when Herdr gave no answer of its own, the
 // SidePaneError that names the look's step and why.
 export type Look = 'yes' | 'no' | SidePaneError
 
-// A look's answer as `step` read it: what `shown` found against `expected`, or `no` when herdr
-// failed with `notFound`, its own word that the thing is gone.
-function lookOf(step: string, ran: Ran, notFound: string, shown: string | undefined, expected: string): Look {
-  if (!ran.isOk) return ran.code === notFound ? 'no' : new SidePaneError(step, ran.reason)
-  if (shown === undefined) return new SidePaneError(step, 'herdr gave no answer it could read')
-  return shown === expected ? 'yes' : 'no'
-}
-
-// Whether a look found yes. Only herdr's own answers decide (E9): a look herdr did not answer
+// Whether a look found yes. Only Herdr's own answers decide (E9): a look Herdr did not answer
 // throws its SidePaneError, so nothing is closed, focused or dropped on a guess.
 export function isYes(look: Look): boolean {
   if (look instanceof SidePaneError) throw look
   return look === 'yes'
 }
 
-// A recorded pane is ours only while herdr shows it with the terminal it had (E9). It is not ours
-// when herdr shows another terminal there or says `pane_not_found`.
-export async function isOurs($: EngineInterface, paneId: string, terminalId: string, timeoutMs: number = HERDR_MS): Promise<Look> {
-  const ran = await herdr($, ['pane', 'get', paneId], timeoutMs)
-  return lookOf('pane get', ran, 'pane_not_found', text(field(ran.result, 'pane'), 'terminal_id'), terminalId)
+// A recorded pane is ours only while the window shows the terminal it had in it (E9). It is not
+// ours when the window shows another terminal there or no such pane.
+export async function isOurs($: EngineInterface, paneId: string, terminalId: string, timeoutMs: number = CALL_MS): Promise<Look> {
+  const panes = await layout($, timeoutMs)
+  if (panes instanceof SidePaneError) return panes
+  return panes.get(terminalId) === paneId ? 'yes' : 'no'
 }
 
-// The agent is live in the pane only while herdr shows it there. It is not when herdr shows it in
-// another pane or says `agent_not_found`.
-async function isAgentIn($: EngineInterface, name: string, paneId: string): Promise<Look> {
-  const ran = await herdr($, ['agent', 'get', name])
-  return lookOf('agent get', ran, 'agent_not_found', text(field(ran.result, 'agent'), 'pane_id'), paneId)
+// One terminal as `hc get` shows it, or undefined when hc says it is not found. Throws a
+// SidePaneError (`hc get`) on any other failure.
+async function terminalInfo($: EngineInterface, terminal: string, timeoutMs: number = CALL_MS): Promise<unknown> {
+  const ran = await hc($, ['get', terminal], timeoutMs)
+  if (ran.isOk && text(ran.result, 'state') === undefined) throw new SidePaneError('hc get', 'hc gave no answer it could read')
+  if (ran.isOk) return ran.result
+  if (ran.code === 'not_found') return undefined
+  throw new SidePaneError('hc get', ran.reason)
+}
+
+// The agent is live only while its terminal is live and still carries its name (E3).
+async function isAgentLive($: EngineInterface, name: string, terminal: string): Promise<Look> {
+  try {
+    const info = await terminalInfo($, terminal)
+    return text(info, 'state') === 'live' && text(field(info, 'labels'), AGENT_LABEL) === name ? 'yes' : 'no'
+  } catch (error) {
+    return error instanceof SidePaneError ? error : new SidePaneError('hc get', messageOf(error))
+  }
 }
 
 // ---------- the record ----------
 
-// The main session's own pane (R4): side panes split from it, and the record is kept under it.
-async function mainPane($: EngineInterface): Promise<string> {
-  const { herdrPaneId } = await role($)
-  if (herdrPaneId === undefined) throw new SidePaneError('herdr pane', 'this session is not in a herdr pane')
-  return herdrPaneId
+// The main session's own hc terminal (R4): the record is kept under it, and side panes split from
+// the pane that shows it.
+async function mainTerminal($: EngineInterface): Promise<string> {
+  const { hcTerminalId } = await role($)
+  if (hcTerminalId === undefined) throw new SidePaneError('herdr terminal', 'this session is not in a Herdr terminal')
+  return hcTerminalId
 }
 
 async function sideKey($: EngineInterface): Promise<string> {
-  return `side:${await mainPane($)}`
+  return `side:${await mainTerminal($)}`
 }
 
 // `fields` of `value` when every one of them is a string, else undefined.
@@ -202,12 +279,12 @@ export function sidePart(record: SideRecord): SideRecord {
   return { ticketId, paneId, paneTerminalId, agentName }
 }
 
-// The side-pane record with each pane checked in herdr (E9), or undefined when there is none or its
-// side pane is no longer ours. A pane that is not ours is dropped from the record and never closed;
-// but when the side pane goes, the activity pane below it is closed while it is still ours.
-// `sideAgentLive` is true only when herdr also finds the agent in the side pane. A look herdr does
-// not answer (`pane get` or `agent get`) throws its SidePaneError before the record is written or
-// any pane closed, so a herdr hiccup loses nothing.
+// The side-pane record with each pane checked in the window (E9), or undefined when there is none
+// or its side pane is no longer ours. A pane that is not ours is dropped from the record and never
+// closed; but when the side pane goes, the activity pane below it is closed while it is still
+// ours. `sideAgentLive` is true only when hc also shows the agent's terminal live. A look Herdr
+// does not answer throws its SidePaneError before the record is written or any pane closed, so a
+// hiccup loses nothing.
 export async function readSide($: EngineInterface): Promise<Side | undefined> {
   const key = await sideKey($)
   const record = recordOf(await $.store.get(key))
@@ -221,7 +298,7 @@ export async function readSide($: EngineInterface): Promise<Side | undefined> {
     await $.store.delete(key)
     return undefined
   }
-  const sideAgentLive = isYes(await isAgentIn($, record.agentName, record.paneId))
+  const sideAgentLive = isYes(await isAgentLive($, record.agentName, record.paneTerminalId))
   let kept = record
   if (activity !== undefined && ourActivity === undefined) {
     kept = sidePart(record)
@@ -247,7 +324,7 @@ export async function updateSide(
 // ---------- names ----------
 
 // E3: `tp-` and the ticket id, lowercased, anything outside `[a-z0-9_-]` made `-`, cut to 32
-// characters, which keeps it a herdr agent name (`[a-z][a-z0-9_-]{0,31}`).
+// characters. It is the value of the side agent's AGENT_LABEL.
 export function agentName(id: string): string {
   return `tp-${id}`
     .toLowerCase()
@@ -255,16 +332,79 @@ export function agentName(id: string): string {
     .slice(0, 32)
 }
 
+// ---------- splitting ----------
+
+// The argv that starts `command` in folder `cwd`: a shell that changes folder and then becomes the
+// command, so the pane runs the command itself and closes when it ends.
+export function inFolder(cwd: string, command: readonly string[]): string[] {
+  return ['/bin/sh', '-c', 'cd -- "$0" && exec "$@"', cwd, ...command]
+}
+
+// The pane the window's keyboard focus is in, by `herdr-app status`, or undefined when it can't
+// say.
+async function focusedPane($: EngineInterface): Promise<string | undefined> {
+  return text((await app($, ['status'])).result, 'focused_pane')
+}
+
+// A new pane split `direction` of pane `from` running `argv`. herdr-app focuses the new pane
+// (checked live), so focus goes back to the pane that had it, best effort. Throws a SidePaneError
+// (`pane split`) when the window split nothing or named no pane and terminal; a pane it named
+// without its terminal is closed.
+export async function splitPane($: EngineInterface, from: string, direction: 'right' | 'down', argv: readonly string[]): Promise<Pane> {
+  const focused = await focusedPane($)
+  const ran = await appDo($, 'pane.split', { direction, pane: from, argv })
+  if (!ran.isOk) throw new SidePaneError('pane split', ran.reason)
+  const paneId = text(ran.result, 'pane')
+  const terminalId = text(ran.result, 'terminal')
+  if (focused !== undefined && focused !== paneId) await appDo($, 'pane.focus', { pane: focused })
+  if (paneId !== undefined && terminalId !== undefined) return { paneId, terminalId }
+  if (paneId !== undefined) await closePane($, paneId)
+  throw new SidePaneError('pane split', 'herdr-app named no pane and terminal')
+}
+
+async function cols($: EngineInterface, terminal: string): Promise<number | undefined> {
+  const ran = await hc($, ['get', terminal])
+  const found = field(ran.result, 'cols')
+  return typeof found === 'number' ? found : undefined
+}
+
+// Both terminals' widths once they read the same twice running (and, given `movedFrom`, the first
+// has moved from it); the last widths read when they never settle.
+async function settledCols($: EngineInterface, a: string, b: string, movedFrom?: number): Promise<[number, number] | undefined> {
+  let last: [number, number] | undefined
+  for (let read = 0; read < COL_READS; read++) {
+    const [ca, cb] = [await cols($, a), await cols($, b)]
+    const now: [number, number] | undefined = ca !== undefined && cb !== undefined ? [ca, cb] : undefined
+    const hasMoved = movedFrom === undefined || now?.[0] !== movedFrom
+    if (now !== undefined && hasMoved && last !== undefined && now[0] === last[0] && now[1] === last[1]) return now
+    last = now
+    await $.clock.sleep(COL_GAP_MS)
+  }
+  return last
+}
+
+// Narrows `side`, just split right of `main`, to SIDE_PANE_SHARE of their width, at least
+// MIN_COLS. Best effort: a width that cannot be read, or a border that did not move, leaves the
+// pane as it is.
+async function narrow($: EngineInterface, side: Pane, mainTerminalId: string): Promise<void> {
+  const [s0, m0] = (await settledCols($, side.terminalId, mainTerminalId)) ?? []
+  if (s0 === undefined || m0 === undefined) return
+  const target = Math.max(MIN_COLS, Math.round((s0 + m0) * SIDE_PANE_SHARE))
+  if (s0 <= target) return
+  if (!(await appDo($, 'pane.resize', { direction: 'right', pane: side.paneId, px: PROBE_PX })).isOk) return
+  const [s1] = (await settledCols($, side.terminalId, mainTerminalId, s0)) ?? []
+  if (s1 === undefined || s1 >= s0 || s1 === target) return
+  // The probe can overshoot a pane only a little wider than its target: then the border moves back.
+  const px = Math.round(Math.abs(s1 - target) * (PROBE_PX / (s0 - s1)))
+  await appDo($, 'pane.resize', { direction: s1 > target ? 'right' : 'left', pane: side.paneId, px })
+}
+
 // ---------- launching ----------
 
 // E7: a new session id from uuidgen, lowercased as Claude Code writes its own.
 async function newSessionId($: EngineInterface): Promise<string> {
-  let out: ProcessRunResult
-  try {
-    out = await $.process.run(['/usr/bin/uuidgen'], { timeoutMs: HERDR_MS })
-  } catch (error) {
-    throw new SidePaneError('uuidgen', messageOf(error))
-  }
+  const out = await runOf($, ['/usr/bin/uuidgen'], CALL_MS)
+  if (typeof out === 'string') throw new SidePaneError('uuidgen', out)
   if (out.exitCode !== 0) throw new SidePaneError('uuidgen', firstLine(out.stderr) || `exit status ${out.exitCode}`)
   return out.stdout.trim().toLowerCase()
 }
@@ -277,44 +417,57 @@ async function isFolder($: EngineInterface, path: string): Promise<boolean> {
   }
 }
 
-// E8: what the side pane's shell, and so its Claude, starts with. An empty value counts as unset.
-// TICKET_PANES_CWD is the folder the pane starts in: the root of the pane's own Claude. role.ts
-// (R4) uses it, with whether a session draws anywhere, to tell that Claude apart from any `claude`
-// a hook or tool starts from the pane, which inherits these variables. CLAUDE_SIDE_SESSION is the
-// shared convention for any session another tool opens beside the main one: it names the opener,
-// and mods with whole-repo prompts (project-nudge) stay quiet where it is set.
+// E8: the variables the side pane's Claude starts with, as `env` takes them. TICKET_PANES_CWD is
+// the folder the pane starts in: the root of the pane's own Claude. role.ts (R4) uses it, with
+// whether a session draws anywhere, to tell that Claude apart from any `claude` a hook or tool
+// starts from the pane, which inherits these variables. CLAUDE_SIDE_SESSION is the shared
+// convention for any session another tool opens beside the main one: it names the opener, and
+// mods with whole-repo prompts (project-nudge) stay quiet where it is set. Herdr starts a pane's
+// program with the core's environment, not this session's, so each one goes in here.
 async function paneEnv($: EngineInterface, id: string, dir: string, cwd: string): Promise<string[]> {
-  const env = [
-    '--env',
-    `TICKET_PANES_TICKET=${id}`,
-    '--env',
-    `TICKETS_DIR=${dir}`,
-    '--env',
-    `TICKET_PANES_CWD=${cwd}`,
-    '--env',
-    'CLAUDE_SIDE_SESSION=ticket-panes',
-  ]
+  const env = [`TICKET_PANES_TICKET=${id}`, `TICKETS_DIR=${dir}`, `TICKET_PANES_CWD=${cwd}`, 'CLAUDE_SIDE_SESSION=ticket-panes']
   const pluginDirs = await $.env.get('CLAUDE_CODE_PLUGIN_DIRS')
-  if (pluginDirs) env.push('--env', `CLAUDE_CODE_PLUGIN_DIRS=${pluginDirs}`)
+  if (pluginDirs) env.push(`CLAUDE_CODE_PLUGIN_DIRS=${pluginDirs}`)
   return env
 }
 
-// A new pane right of the main one, SIDE_PANE_SHARE of its width, focus left where it was.
-async function splitPane($: EngineInterface, split: Split): Promise<Pane> {
-  const args = ['pane', 'split', split.from, '--direction', 'right', '--ratio', SPLIT_RATIO, '--no-focus', '--cwd', split.cwd]
-  const ran = await herdr($, [...args, ...split.env])
-  if (!ran.isOk) throw new SidePaneError('pane split', ran.reason)
-  const pane = field(ran.result, 'pane')
-  const paneId = text(pane, 'pane_id')
-  const terminalId = text(pane, 'terminal_id')
-  if (paneId !== undefined && terminalId !== undefined) return { paneId, terminalId }
-  if (paneId !== undefined) await closePane($, paneId)
-  throw new SidePaneError('pane split', 'herdr named no pane and terminal')
+// Where a side pane splits from and what it runs, but for the session arguments.
+type Split = { mainTerminalId: string; cwd: string; env: string[]; name: string }
+
+// How a start went: `ok`, `waiting` (Claude started on a question, folder trust say), or the
+// reason it failed: the terminal ended, or never said it was ready.
+type Start = 'ok' | 'waiting' | { failed: string }
+
+// Splits a pane right of the main session's and starts Claude in it with `session` (its session
+// arguments): labels its terminal with the agent's name (E3), narrows the pane, and waits for
+// Claude to be ready or to ask a question.
+async function startSide($: EngineInterface, split: Split, session: readonly string[], id: string): Promise<{ pane: Pane; start: Start }> {
+  const from = await paneOf($, split.mainTerminalId)
+  if (from === undefined) throw new SidePaneError('herdr pane', 'no pane shows this session')
+  const argv = inFolder(split.cwd, ['env', ...split.env, 'claude', ...session, '-n', `ticket ${id}`])
+  const pane = await splitPane($, from, 'right', argv)
+  // A label hc refuses (the terminal already ended, as when a resume fails at once) is a start that
+  // failed: the caller closes the pane, or retries a resume (E13).
+  const labeled = await hc($, ['label', pane.terminalId, `${AGENT_LABEL}=${split.name}`])
+  if (!labeled.isOk) return { pane, start: { failed: `hc label: ${labeled.reason}` } }
+  await narrow($, pane, split.mainTerminalId)
+  await hc($, ['wait', pane.terminalId, '--timeout', '30'], START_MS)
+  return { pane, start: await startOf($, pane.terminalId) }
 }
 
-// Starts Claude in the pane under `name`; `args` are Claude's own (`agent start` has no `--cwd`).
-async function startAgent($: EngineInterface, name: string, paneId: string, args: readonly string[]): Promise<Ran> {
-  return herdr($, ['agent', 'start', name, '--kind', 'claude', '--pane', paneId, '--timeout', '30000', '--', ...args], START_MS)
+// What the terminal says after the wait for its start. Only a terminal that ended is a start that
+// failed: a live one not yet ready (the wait ended early, on a message to this session say) is
+// left to come up, as one that started.
+async function startOf($: EngineInterface, terminal: string): Promise<Start> {
+  let info: unknown
+  try {
+    info = await terminalInfo($, terminal)
+  } catch (error) {
+    return { failed: messageOf(error) }
+  }
+  if (info === undefined) return { failed: 'its terminal is gone' }
+  if (text(info, 'state') !== 'live') return { failed: `claude exited (status ${String(field(info, 'exit_code') ?? 'unknown')})` }
+  return text(field(info, 'status'), 'state') === 'blocked' ? 'waiting' : 'ok'
 }
 
 // Records `pane` as ticket `id`'s side pane. A new pane has no activity pane below it yet, so any
@@ -325,15 +478,15 @@ async function keepRecord($: EngineInterface, id: string, pane: Pane, name: stri
 
 // The answer for a start that went through: at once, or waiting on the question Claude started on
 // (D15).
-function placed($: EngineInterface, id: string, pane: Pane, started: Ran): Launched {
-  if (started.isOk) return { paneId: pane.paneId }
+function placed($: EngineInterface, id: string, pane: Pane, start: Start): Launched {
+  if (start === 'ok') return { paneId: pane.paneId }
   notify($, `${id} needs an answer in the side pane`)
   return { paneId: pane.paneId, waiting: true }
 }
 
-// Before the E13 retry closes a side pane: the recorded activity pane closes first while it is
-// still ours, and the record goes, since neither pane stays. A look herdr does not answer leaves
-// the activity pane open, as one not ours: the side pane above it is closing anyway.
+// Before the E13 retry: the recorded activity pane closes first while it is still ours, and the
+// record goes, since neither pane stays. A look Herdr does not answer leaves the activity pane
+// open, as one not ours.
 async function dropRecord($: EngineInterface): Promise<void> {
   const key = await sideKey($)
   const activity = activityOf(recordOf(await $.store.get(key)))
@@ -345,58 +498,56 @@ async function dropRecord($: EngineInterface): Promise<void> {
 
 // E13: the recorded conversation did not start. Its pane closes and a fresh one starts a new
 // conversation (D18).
-async function startOver($: EngineInterface, id: string, split: Split, name: string, failed: Pane): Promise<Launched> {
+async function startOver($: EngineInterface, id: string, split: Split, failed: Pane): Promise<Launched> {
   await dropRecord($)
   await closePane($, failed.paneId)
   const sessionId = await newSessionId($)
-  const pane = await splitPane($, split)
-  const started = await startAgent($, name, pane.paneId, ['--session-id', sessionId, '-n', `ticket ${id}`])
-  if (!started.isOk && started.code !== NOT_READY) {
+  const { pane, start } = await startSide($, split, ['--session-id', sessionId], id)
+  if (typeof start === 'object') {
     await closePane($, pane.paneId)
-    throw new SidePaneError('agent start', started.reason)
+    throw new SidePaneError('agent start', start.failed)
   }
   notify($, `${id}: earlier conversation not found; started a new one`)
-  await keepRecord($, id, pane, name)
-  return placed($, id, pane, started)
+  await keepRecord($, id, pane, split.name)
+  return placed($, id, pane, start)
 }
 
 // Opens ticket `id`'s side agent (E7, E8, E13) in a new pane split right of the main session's.
-// It resumes the conversation R3 recorded for the ticket, the split starting in its recorded
-// folder when that is still there (else the session root), or starts a new one, and records the
-// pane (E9). It never writes R3.
-// - `agent_not_ready` (Claude started on a question): the pane stays and is recorded, and the
-//   person is told it needs an answer (D15); resolves with `waiting`.
+// It resumes the conversation R3 recorded for the ticket, in its recorded folder when that is
+// still there (else the session root), or starts a new one, and records the pane (E9). It never
+// writes R3.
+// - Claude started on a question: the pane stays and is recorded, and the person is told it needs
+//   an answer (D15); resolves with `waiting`.
 // - Any other failure of a resume: E13, a new conversation in a fresh pane.
 // - Any other failure: the pane this call split is closed, nothing is recorded, and it throws a
 //   SidePaneError naming the step.
 export async function launch($: EngineInterface, id: string): Promise<Launched> {
-  const from = await mainPane($)
+  const mainTerminalId = await mainTerminal($)
   const dir = await ticketsDir($)
   if (dir === undefined) throw new SidePaneError('tickets dir', 'no tickets dir for this session')
   const recorded = await recordedSession($, dir, id)
   const cwd = recorded !== undefined && (await isFolder($, recorded.cwd)) ? recorded.cwd : await $.session.root()
-  const split: Split = { from, cwd, env: await paneEnv($, id, dir, cwd) }
-  const name = agentName(id)
+  const split: Split = { mainTerminalId, cwd, env: await paneEnv($, id, dir, cwd), name: agentName(id) }
   // A new session id comes before the split, so a uuidgen failure leaves nothing to close.
   const session = recorded === undefined ? ['--session-id', await newSessionId($)] : ['--resume', recorded.sessionId]
-  const pane = await splitPane($, split)
-  const started = await startAgent($, name, pane.paneId, [...session, '-n', `ticket ${id}`])
-  if (started.isOk || started.code === NOT_READY) {
-    await keepRecord($, id, pane, name)
-    return placed($, id, pane, started)
+  const { pane, start } = await startSide($, split, session, id)
+  if (typeof start !== 'object') {
+    await keepRecord($, id, pane, split.name)
+    return placed($, id, pane, start)
   }
-  if (recorded !== undefined) return startOver($, id, split, name, pane)
+  if (recorded !== undefined) return startOver($, id, split, pane)
   await closePane($, pane.paneId)
-  throw new SidePaneError('agent start', started.reason)
+  throw new SidePaneError('agent start', start.failed)
 }
 
 // ---------- exiting ----------
 
-// The agent's herdr status (`idle`, `done`, `working`, `blocked` or `unknown`), or undefined when
-// herdr finds no agent of that name.
-export async function agentStatus($: EngineInterface, name: string): Promise<string | undefined> {
-  const ran = await herdr($, ['agent', 'get', name])
-  return text(field(ran.result, 'agent'), 'agent_status')
+// The agent's hc status (`idle`, `done`, `working`, `blocked` or `error`), or undefined when hc
+// shows no such live terminal or no status.
+export async function agentStatus($: EngineInterface, terminal: string): Promise<string | undefined> {
+  const ran = await hc($, ['get', terminal])
+  if (text(ran.result, 'state') !== 'live') return undefined
+  return text(field(ran.result, 'status'), 'state')
 }
 
 // E6: `idle` and `done` are idle; anything else, a status that could not be read included, is
@@ -405,77 +556,63 @@ export function isIdle(status: string | undefined): boolean {
   return status === 'idle' || status === 'done'
 }
 
-function baseName(path: string): string {
-  return path.slice(path.lastIndexOf('/') + 1)
+async function isLive($: EngineInterface, terminal: string): Promise<boolean> {
+  const ran = await hc($, ['get', terminal])
+  return text(ran.result, 'state') === 'live'
 }
 
-// A foreground process is Claude by the name it was started as: the native install runs as a file
-// named for its version, and an npm install as the script node runs.
-function isClaude(entry: unknown): boolean {
-  const argv = field(entry, 'argv')
-  const names = [field(entry, 'name'), field(entry, 'argv0'), ...(Array.isArray(argv) ? argv.slice(0, 2) : [])]
-  return names.some(name => typeof name === 'string' && baseName(name) === 'claude')
-}
-
-async function isClaudeIn($: EngineInterface, paneId: string): Promise<boolean> {
-  const ran = await herdr($, ['pane', 'process-info', '--pane', paneId])
-  const processes = field(field(ran.result, 'process_info'), 'foreground_processes')
-  return Array.isArray(processes) && processes.some(isClaude)
-}
-
-// Waits for `claude` to leave the pane's foreground: up to 10 checks, 500 ms apart. A check that
-// fails ends the wait.
-async function waitForExit($: EngineInterface, paneId: string): Promise<void> {
-  for (let check = 1; await isClaudeIn($, paneId); check++) {
+// Waits for the terminal to end: up to 10 checks, 500 ms apart. A check that fails ends the wait.
+async function waitForExit($: EngineInterface, terminal: string): Promise<void> {
+  for (let check = 1; await isLive($, terminal); check++) {
     if (check === EXIT_CHECKS) return
     await $.clock.sleep(EXIT_CHECK_GAP_MS)
   }
 }
 
-// E5: ends agent `name` and closes its pane. A busy agent is interrupted and waited for first;
-// then `ctrl+c` clears what was typed, `/exit` ends Claude, and the pane closes once `claude` has
-// left its foreground, or after the last check. A step that fails is passed over: the pane closes
-// either way.
-export async function exitAgent($: EngineInterface, name: string, paneId: string): Promise<void> {
-  if (!isIdle(await agentStatus($, name))) {
-    await herdr($, ['agent', 'send-keys', name, 'esc'])
-    await herdr($, ['agent', 'wait', name, '--until', 'idle', '--until', 'done', '--timeout', '10000'], WAIT_MS)
+// E5: ends the side agent in `terminal` and closes its pane. A busy agent is interrupted and
+// waited for first; then `ctrl+c` clears what was typed, `/exit` ends Claude (its pane closes
+// with it, a few seconds later), and the pane is closed once the terminal has ended, or after the
+// last check. A step that fails is passed over: the pane closes either way.
+export async function exitAgent($: EngineInterface, terminal: string, paneId: string): Promise<void> {
+  if (!isIdle(await agentStatus($, terminal))) {
+    await hc($, ['keys', terminal, 'esc'])
+    await hc($, ['wait', terminal, '--timeout', '10'], WAIT_MS)
   }
-  await herdr($, ['agent', 'send-keys', name, 'ctrl+c'])
-  await herdr($, ['agent', 'prompt', name, '/exit'])
-  await waitForExit($, paneId)
+  await hc($, ['keys', terminal, 'ctrl+c'])
+  // Typed as keys: `hc send` would wait up to a minute on a draft the person left in the pane.
+  await hc($, ['keys', terminal, ...EXIT_KEYS])
+  await waitForExit($, terminal)
   await closePane($, paneId)
 }
 
-// The whole activity parts of the records whose side pane is `paneId`. The side session does not
-// know the main session's pane the record is kept under, so it looks through every `side:` record.
-// herdr gives no closed pane's id again while it runs, but the store outlives herdr, and a record
-// whose main session ended unclicked stays in it: so every record naming this pane counts, and
-// only herdr's look (E9) says which activity pane is ours.
-async function activitiesOver($: EngineInterface, paneId: string): Promise<Activity[]> {
+// The whole activity parts of the records whose side terminal is `terminal`. The side session does
+// not know the main session's terminal the record is kept under, so it looks through every `side:`
+// record. A record whose main session ended unclicked stays in the store: so every record naming
+// this terminal counts, and only the window's look (E9) says which activity pane is ours.
+async function activitiesOver($: EngineInterface, terminal: string): Promise<Activity[]> {
   const found: Activity[] = []
   for (const key of await $.store.keys()) {
     if (!key.startsWith('side:')) continue
     const record = recordOf(await $.store.get(key))
-    const activity = record?.paneId === paneId ? activityOf(record) : undefined
+    const activity = record?.paneTerminalId === terminal ? activityOf(record) : undefined
     if (activity !== undefined) found.push(activity)
   }
   return found
 }
 
-// The side session's own panes as the person leaves its Claude (`/exit`, ctrl+c, ctrl+d): the
-// run-activity pane below it, while that is ours (E9; a look for each record naming this pane, one
-// in the common case), then `paneId`, the side session's own pane,
-// which ends the process this runs in, so it goes last. The record is only read: the main session
-// may be writing it (a switch), and its next `readSide` drops a record whose side pane is gone. It
-// never throws: a store that cannot be read leaves the activity pane to that `readSide`, and a
-// close of a pane already gone (a switch's `exitAgent` got there first) or a look herdr does not
-// answer is passed over, so the side pane still closes.
-export async function closeOwnPanes($: EngineInterface, paneId: string): Promise<void> {
-  // herdr's runner, and so isOurs and closePane, never throw; only the store can.
-  const activities = await activitiesOver($, paneId).catch((): Activity[] => [])
+// The side session's activity pane as the person leaves its Claude (`/exit`, ctrl+c, ctrl+d),
+// while that is ours (E9; one window look for all the records naming this terminal). The side
+// pane itself closes when this process ends. The record is only read: the main session may be
+// writing it (a switch), and its next `readSide` drops a record whose side pane is gone. It never
+// throws: a store that cannot be read leaves the activity pane to that `readSide`, and a close of a
+// pane already gone or a look Herdr does not answer is passed over.
+export async function closeOwnPanes($: EngineInterface, terminal: string): Promise<void> {
+  // The runners, and so layout and closePane, never throw; only the store can.
+  const activities = await activitiesOver($, terminal).catch((): Activity[] => [])
+  if (activities.length === 0) return
+  const panes = await layout($, END_MS)
+  if (panes instanceof SidePaneError) return
   for (const { activityPaneId, activityTerminalId } of activities) {
-    if ((await isOurs($, activityPaneId, activityTerminalId, END_MS)) === 'yes') await closePane($, activityPaneId, END_MS)
+    if (panes.get(activityTerminalId) === activityPaneId) await closePane($, activityPaneId, END_MS)
   }
-  await closePane($, paneId, END_MS)
 }

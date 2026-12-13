@@ -1,11 +1,11 @@
 import type { EngineInterface } from 'claude-code'
 
-import { SidePaneError, agentName, closePane, field, herdr, launch, readSide, text } from './herdr'
+import { AGENT_LABEL, SidePaneError, agentName, appDo, closePane, field, hc, launch, paneOf, readSide, text } from './herdr'
 import type { Launched, Side } from './herdr'
 import { role } from './role'
 import { decideSwitch } from './switch'
 
-// Where a click on a ticket goes in a main session in herdr (R4). The noun's `open` (Task 2.4)
+// Where a click on a ticket goes in a main session in Herdr (R4). The noun's `open` (Task 2.4)
 // calls `openSidePane` once per click, inside its open lock, and opens the read-only pane when it
 // throws (D13). In order:
 // 1. A live agent named for the ticket (E3) outside our record is focused (E11).
@@ -26,23 +26,27 @@ export type OpenResult = {
   waiting?: boolean
 }
 
-// ---------- herdr ----------
-// Each call goes through herdr.ts's runner, with its default timeout of 10 s.
+// ---------- Herdr ----------
+// Each call goes through herdr.ts's runners, with their default timeout of 10 s.
 
-// One `herdr agent list`, as a lookup: the pane of the live agent named `name`, or undefined when
-// the list shows none. A list herdr does not give stops the click: without it, a launch could start
-// a second Claude on the conversation an agent outside our record holds (E11).
-async function listedPanes($: EngineInterface): Promise<(name: string) => string | undefined> {
-  const ran = await herdr($, ['agent', 'list'])
+// One `hc ls --label`, as a lookup: the terminal of the live agent named `name` (E3), or undefined
+// when hc shows none. A list hc does not give stops the click: without it, a launch could start a
+// second Claude on the conversation an agent outside our record holds (E11).
+async function listedAgent($: EngineInterface, name: string): Promise<string | undefined> {
+  const ran = await hc($, ['ls', '--label', `${AGENT_LABEL}=${name}`])
   if (!ran.isOk) throw new SidePaneError('agent list', ran.reason)
-  const agents = field(ran.result, 'agents')
-  return name => text(Array.isArray(agents) ? agents.find(agent => text(agent, 'name') === name) : undefined, 'pane_id')
+  const terminals = field(ran.result, 'terminals')
+  if (!Array.isArray(terminals)) throw new SidePaneError('agent list', 'hc gave no answer it could read')
+  return text(
+    terminals.find(entry => text(entry, 'state') === 'live'),
+    'address',
+  )
 }
 
-// Moves herdr's focus to agent `name`. A focus herdr refuses stops the click, so the person is told
-// what failed (D13) instead of seeing nothing happen.
-async function focusAgent($: EngineInterface, name: string): Promise<void> {
-  const ran = await herdr($, ['agent', 'focus', name])
+// Shows the agent in `terminal` in the window. A focus the window refuses stops the click, so the
+// person is told what failed (D13) instead of seeing nothing happen.
+async function focusAgent($: EngineInterface, terminal: string): Promise<void> {
+  const ran = await appDo($, 'agent.focus', { terminal })
   if (!ran.isOk) throw new SidePaneError('agent focus', ran.reason)
 }
 
@@ -61,34 +65,34 @@ async function closeSide($: EngineInterface, side: Side): Promise<void> {
   await closePane($, side.paneId)
 }
 
-// Routes a click on ticket `id` in a main session in herdr (R4), as the steps above say. A side
-// session opens no side pane of its own (D12), so it is refused before any herdr call. Throws a
+// Routes a click on ticket `id` in a main session in Herdr (R4), as the steps above say. A side
+// session opens no side pane of its own (D12), so it is refused before any Herdr call. Throws a
 // SidePaneError naming the step that failed: here `agent list`, `agent get` or `agent focus`, and
-// from herdr.ts `herdr pane`, `pane get`, `tickets dir`, `uuidgen`, `pane split` or `agent start`.
+// from herdr.ts `herdr terminal`, `herdr pane`, `herdr-app ls`, `hc get`, `tickets dir`, `uuidgen`,
+// `pane split` or `agent start`.
 export async function openSidePane($: EngineInterface, id: string): Promise<OpenResult> {
   const { kind } = await role($)
   if (kind === 'side') throw new SidePaneError('side session', 'opens no side pane of its own')
   const side = await readSide($)
   const name = agentName(id)
-  const paneOf = await listedPanes($)
-  const pane = paneOf(name)
-  const isOurs = side !== undefined && side.agentName === name && side.paneId === pane
-  if (pane !== undefined && !isOurs) {
-    await focusAgent($, name)
-    return { kind: 'focused-foreign', paneId: pane }
+  const terminal = await listedAgent($, name)
+  const isOurs = side !== undefined && side.agentName === name && side.paneTerminalId === terminal
+  if (terminal !== undefined && !isOurs) {
+    await focusAgent($, terminal)
+    return { kind: 'focused-foreign', paneId: await paneOf($, terminal) }
   }
   if (side === undefined) return opened(await launch($, id))
-  // readSide read the side agent as gone, but the list shows it in its pane: herdr's `agent get`
-  // failed or missed it. The next step for a gone agent would close its pane over the live agent,
-  // so the click stops (D13).
-  if (!side.sideAgentLive && paneOf(side.agentName) === side.paneId) {
-    throw new SidePaneError('agent get', `herdr lists ${side.agentName} in ${side.paneId} but did not show it there`)
+  // readSide read the side agent as gone, but hc lists it live in its terminal: hc's `get` failed
+  // or missed it. The next step for a gone agent would close its pane over the live agent, so the
+  // click stops (D13).
+  if (!side.sideAgentLive && (await listedAgent($, side.agentName)) === side.paneTerminalId) {
+    throw new SidePaneError('agent get', `hc lists ${side.agentName} as ${side.paneTerminalId} but did not show it live`)
   }
   if (!side.sideAgentLive) {
     await closeSide($, side)
     return opened(await launch($, id))
   }
   if (side.ticketId !== id) return decideSwitch($, side, id)
-  await focusAgent($, side.agentName)
+  await focusAgent($, side.paneTerminalId)
   return { kind: 'focused-own', paneId: side.paneId }
 }

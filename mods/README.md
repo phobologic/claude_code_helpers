@@ -8,7 +8,7 @@ marketplace, `claude-mods`, like `languages/`.
 |---|---|
 | `workflow-monitor` | A live band above the prompt, full width, under the transcript. It shows a `/run-tickets` run of the session's repo (from `run-tickets-status --json`): the newest one the session launched, so a run another session starts later in the same repo does not take its place, or else the repo's newest. It shows its progress and each ticket not merged yet, with when its current step started. Below that, a count of the agents workflow scripts started in the session, and each one still running with its start time and how long it has run. Shows on the first workflow agent of a session. `/workflow-monitor` shows or hides it, and once hidden it stays hidden for the session until shown again. When it is taller than its room (at most half the terminal) it scrolls; its `[-]` mark collapses it. While `ticket-panes` is loaded, each of those tickets' ids is a button that opens the ticket, as a reply's ticket button does. It draws only its own row of the band; Claude Code stacks each mod's row, so another mod's band (such as `ticket-panes`' ticket band in a side pane) shows beside it. |
 | `worktree-snapshots` | Before each Bash command, saves the session's git checkout (tracked files as they are on disk, and untracked files that are not ignored) as a snapshot, so work a command destroys can be restored. Snapshots are kept for 3 days, then git cleans them up. It never asks anything and never stops a command. The `snapshots` skill (`/worktree-snapshots:snapshots`) lists, inspects and restores them. |
-| `ticket-panes` | Makes tk tickets clickable. A reply that mentions tickets gets a dim `tickets:` row under it, a button per ticket. In a session running in herdr, a button opens a Claude agent for that ticket in a side pane to the right, with the ticket drawn in a band above its prompt and, while a `/run-tickets` run is working on the ticket, the run's live status for it in a pane below. Outside herdr, and inside a side pane, a button opens a read-only ticket pane in Claude Code instead. |
+| `ticket-panes` | Makes tk tickets clickable. A reply that mentions tickets gets a dim `tickets:` row under it, a button per ticket. In a session running in Herdr's desktop app (herdr-app with herdr-core), a button opens a Claude agent for that ticket in a side pane to the right, with the ticket drawn in a band above its prompt and, while a `/run-tickets` run is working on the ticket, the run's live status for it in a pane below. Outside Herdr, and inside a side pane, a button opens a read-only ticket pane in Claude Code instead. |
 | `project-nudge` | A band above the prompt that says what to do next in this repo, from the repo's own `.claude/nudge/run` script: a title, a few lines, and a Load button that fills the prompt with the next command. The first time, it asks before running the script, and it asks again whenever the script or a file it relies on changes. The `nudge-setup` skill (`/project-nudge:nudge-setup`) writes the script for a repo. |
 | `clockwork-owl` | A sarcastic brass owl floating above the prompt's right edge. Its mood follows the session (working, waiting on you, a failed test run, asleep), and now and then it says something in a bubble: canned lines, or a Haiku remark about what you've been doing. A repo can tune its voice and what it reacts to in `.claude/owl.json`. `/owl` hushes or hides it. |
 
@@ -139,33 +139,40 @@ a session loads it from a folder you own.
 - One open at a time: a click while another ticket is opening toasts
   `still opening <id>` and does nothing else. What one click has to say comes as one
   toast when it is done.
-- A click in herdr (a session with `HERDR_ENV=1` and a `HERDR_PANE_ID`, not itself a
+- A click in Herdr (the desktop app: a session in a herdr-core terminal, so with
+  `HC_TERMINAL_ID` set, that the herdr-app window shows in a pane, and not itself a
   side pane) opens the ticket's side pane: one per session, split to the right of the
-  session's pane at 30% of its width (a switch, and a retry after a conversation that
-  could not be resumed, split the same way) without taking focus, running `claude` on
-  the default model under
-  the herdr agent name `tp-<id>` and the session name `ticket <id>`.
+  session's pane (`herdr-app do pane.split`) and narrowed to 30% of the width, at least
+  44 columns (a switch, and a retry after a conversation that could not be resumed,
+  split the same way), without taking focus. The pane runs `claude` itself, on the
+  default model, with the session name `ticket <id>`; hc labels its terminal
+  `ticket-panes.agent=tp-<id>`, which is how a click finds it. A session in a Herdr
+  terminal that no open window shows (the window is closed, or the terminal is only
+  attached with `hc attach`) counts as outside Herdr. The older herdr TUI is not
+  supported: there a click opens the read-only pane.
   - The same ticket again focuses its agent.
-  - Leaving the side Claude (`/exit`, ctrl+c or ctrl+d in the pane) closes the side
-    pane and the run-activity pane below it; `/clear` and `/resume` there keep them.
-    The next click on the ticket opens a fresh side pane that resumes its
-    conversation. A side pane still open on a bare shell (its Claude crashed or was
-    killed, or the close failed) is closed with the pane below it on the next click,
-    which opens the ticket in a fresh pane the same way.
+  - Leaving the side Claude (`/exit`, ctrl+c or ctrl+d in the pane) ends the pane's
+    program, so herdr-app closes the side pane, and the side session closes the
+    run-activity pane below it; `/clear` and `/resume` there keep them. The next click
+    on the ticket opens a fresh side pane that resumes its conversation. A side pane
+    whose terminal still shows but whose agent hc no longer shows live is closed with
+    the pane below it on the next click, which opens the ticket in a fresh pane the
+    same way.
   - Another ticket, while the side agent is idle: the agent is ended and its pane
     closed, and the clicked ticket opens in a fresh pane. Ending it sends ctrl+c, which
-    clears anything typed in the side pane and not sent, then `/exit`.
+    clears anything typed in the side pane and not sent, then types `/exit` with
+    `hc keys`.
   - Another ticket, while the side agent is working or blocked: nothing changes, and
     the toast names the side pane's ticket:
     `<id> is still working; click again to switch anyway`. A second click on the same
     ticket within 15 seconds switches, interrupting the turn with Esc first.
-  - herdr shows an agent as working only a moment after a prompt is sent, so a click
+  - hc shows an agent as working only a moment after a prompt is sent, so a click
     right after you send one in the side pane can switch away from an agent that has
     just started its turn.
   - A live agent for the ticket in another pane (another session's side pane, say) is
     focused instead of starting a second Claude on the same conversation.
-  - When herdr fails, the toast says `no side pane for <id>: <step>: <reason>` and the
-    read-only pane opens instead.
+  - When hc or herdr-app fails, the toast says `no side pane for <id>: <step>: <reason>`
+    and the read-only pane opens instead.
 - Each ticket of a repo keeps one conversation: a click resumes it, in the folder it
   ran in while that is still there, or starts a new one. A side session records
   itself on the first prompt you type in it (not a slash command), so a side pane left
@@ -230,22 +237,24 @@ a session loads it from a folder you own.
   `run-tickets-status --ticket <id> --watch 30 <run-id>`, the run's opening lines and
   the ticket's block, drawn again every 30 seconds. It is checked on each click only,
   so a click after the run is done closes it, and a switch to another ticket closes it
-  with the side pane. A click keeps it only while `herdr pane process-info` shows it
-  still running that watch for the run that holds the ticket now: after a `--resume`
-  under a new run id, after Ctrl-C in it, or when herdr can't say, the click replaces it
-  with a fresh watch. When the lookup fails, or the new pane can't be split or given
-  its command, the side pane stays and the toast says
-  `no run activity for <id>: <what failed>`.
-- Outside herdr the button opens the read-only pane: the ticket from its file with
+  with the side pane. The watch is the pane's own program, so Ctrl-C in it, or the
+  watch ending, closes the pane. A click keeps it only while `hc get` shows its
+  terminal still running that watch for the run that holds the ticket now: after a
+  `--resume` under a new run id, or when hc can't say, the click replaces it with a
+  fresh watch. When the lookup fails, or the new pane can't be split, the side pane
+  stays and the toast says `no run activity for <id>: <what failed>`.
+- Outside Herdr the button opens the read-only pane: the ticket from its file with
   everything shown, notes included, and no agent. Esc closes it. Another ticket
   replaces it, with a toast `Showing <new> (replaced <old>)`.
-- Needs on the session's `PATH`: `herdr` for side panes, `run-tickets-status` for the
-  activity pane and the guard's run lookup, and `tk` for the guard's backlog lookup;
-  and `/usr/bin/uuidgen` for new conversations. A side pane starts with
-  `TICKET_PANES_TICKET`, `TICKETS_DIR` and `TICKET_PANES_CWD` (the folder it starts
-  in) set, `CLAUDE_SIDE_SESSION=ticket-panes` (the shared side-session marker, which
-  keeps `project-nudge` quiet there), and `CLAUDE_CODE_PLUGIN_DIRS` passed on when the
-  session has it.
+- Needs on the session's `PATH`: `hc` and `herdr-app` for side panes,
+  `run-tickets-status` for the activity pane and the guard's run lookup, and `tk` for
+  the guard's backlog lookup; and `/usr/bin/uuidgen` for new conversations. The side
+  and activity panes start with the herdr-core's environment, not the session's, so
+  `claude` and `run-tickets-status` must be on the core's login `PATH` too. A side pane
+  starts (through `env`) with `TICKET_PANES_TICKET`, `TICKETS_DIR` and
+  `TICKET_PANES_CWD` (the folder it starts in) set, `CLAUDE_SIDE_SESSION=ticket-panes`
+  (the shared side-session marker, which keeps `project-nudge` quiet there), and
+  `CLAUDE_CODE_PLUGIN_DIRS` passed on when the session has it.
 - Only the side pane's own Claude is a side session: one with `TICKET_PANES_TICKET`
   set that draws somewhere (a REPL, not a `claude -p` or SDK run) and whose root is the
   folder `TICKET_PANES_CWD` names (or that has none). Processes it starts inherit both

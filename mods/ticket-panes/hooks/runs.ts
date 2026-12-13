@@ -17,7 +17,7 @@ const FIND = 'run-tickets-status --find-ticket'
 
 // A run id as the workflow gives one (`wf_<hex>-<hex>`): letters, digits, `_` and `-`, not
 // starting with `-`. The id comes from repo files through the lookup, and callers put it in
-// commands (2.5's `herdr pane run`), so an id with anything else in it, which could read as a
+// commands (the activity pane's watch), so an id with anything else in it, which could read as a
 // flag or as shell, is not an answer.
 const RUN_ID = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/
 

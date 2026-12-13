@@ -1,60 +1,54 @@
 import type { EngineInterface, FsStat, ProcessRunInit, ProcessRunResult } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
-import { SidePaneError } from './herdr'
+import { AGENT_LABEL, SidePaneError } from './herdr'
 import type { SideRecord } from './herdr'
+import { HerdrWorld, NEW_ID } from './herdr-world'
+import type { FakeTerminal, Status, WorldInit } from './herdr-world'
 import { forgetRole } from './role'
 import { openSidePane } from './route'
 import { decideSwitch } from './switch'
 
-// openSidePane is called by no hook of this task (the noun, Task 2.4, will call it), and a test's
-// own `$` has no env, store or clock, so it runs against a stand-in `$`, as herdr.test.ts does: its
-// `process.run` fakes herdr, with panes, their terminals and agents, JSON answers on stdout, and
-// herdr's errors as JSON on stderr with exit status 1. Module variables carry over from test to
-// test, so each stand-in starts the role over. A switch.ts past its stub remembers the click it
-// declined, in a module variable too; each stand-in's clock starts an hour after the last one's,
-// so no click lands within another test's 15 seconds (D14).
+// openSidePane is called by the noun's open, and a test's own `$` has no env, store or clock, so
+// it runs against a stand-in `$` whose `process.run` is herdr-world.ts's fake Herdr: hc's
+// terminals and agent statuses, and herdr-app's panes. The main session runs in terminal t1, shown
+// in pane p1. Module variables carry over from test to test, so each stand-in starts the role over.
+// switch.ts remembers the click it declined in a module variable too; each stand-in's clock starts
+// an hour after the last one's, so no click lands within another test's 15 seconds (D14).
 
-const MAIN = 'w1:p1'
+const MAIN = 't1'
 const KEY = `side:${MAIN}`
 const DIR = '/repo/.tickets'
-const ENV: Record<string, string> = { HERDR_ENV: '1', HERDR_PANE_ID: MAIN, TICKETS_DIR: DIR }
-const UUID = '0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D'
-const NEW_ID = UUID.toLowerCase()
+const ENV: Record<string, string> = { HC_TERMINAL_ID: MAIN, TICKETS_DIR: DIR }
 
-const AB12: SideRecord = { ticketId: 'x-ab12', paneId: 'w1:p2', paneTerminalId: 'term-2', agentName: 'tp-x-ab12' }
-const AB12_ACTIVITY: SideRecord = { ...AB12, activityPaneId: 'w1:p3', activityTerminalId: 'term-3', activityTicketId: 'x-ab12' }
-const CD34: SideRecord = { ticketId: 'x-cd34', paneId: 'w1:p2', paneTerminalId: 'term-2', agentName: 'tp-x-cd34' }
+const AB12: SideRecord = { ticketId: 'x-ab12', paneId: 'p2', paneTerminalId: 't2', agentName: 'tp-x-ab12' }
+const AB12_ACTIVITY: SideRecord = { ...AB12, activityPaneId: 'p3', activityTerminalId: 't3', activityTicketId: 'x-ab12' }
+const CD34: SideRecord = { ticketId: 'x-cd34', paneId: 'p2', paneTerminalId: 't2', agentName: 'tp-x-cd34' }
 // x-ab12's recorded conversation (R3), which a click resumes.
 const AB12_SESSION = { [`session:${DIR}:x-ab12`]: { sessionId: 'S1', cwd: '/repo' } }
 
-// Foreground processes as herdr lists them: a shell, and Claude's native install.
-const SHELL = { argv: ['-zsh'], argv0: '-zsh', cmdline: '-zsh', name: 'zsh', pid: 100 }
-const NATIVE_CLAUDE = { argv: ['claude'], argv0: 'claude', cmdline: 'claude', name: '2.1.302', pid: 101 }
+// A live Claude labeled as the side agent `name` (E3), with `status`.
+function agent(name: string, status: Status): FakeTerminal {
+  return { labels: { [AGENT_LABEL]: name }, status, argv: ['claude'] }
+}
 
-type FakeAgent = { name?: string; status: string }
-type FakePane = { terminalId: string; agent?: FakeAgent }
-// What a faked command does instead of its work: answers this, or rejects with it.
+// A terminal whose program has ended, still shown in its pane (a close that failed, say).
+const ENDED: FakeTerminal = { state: 'finished', exitCode: 1, argv: ['claude'] }
+// A run-activity pane's watch.
+const WATCH: FakeTerminal = { argv: ['run-tickets-status'] }
+
+// Another main session's side agent for x-ab12, in its own pane.
+const THEIRS = { terminals: { t35: agent('tp-x-ab12', 'idle') }, panes: { p35: 't35' } }
+
+// What a faked call does instead of going to the world: answers this, or rejects with it.
 type Instead = ProcessRunResult | { rejects: unknown }
-type World = {
+type Fake = {
   env?: Record<string, string>
   store?: Record<string, unknown>
-  panes?: Record<string, FakePane>
-  // What each `agent start` does, in order; one past the list starts the agent.
-  starts?: ('ok' | { code: string; message?: string })[]
-  // Commands answered otherwise, by `<group> <verb>` or `<group> <verb> <last argument>`.
+  // The world beyond the main session's terminal and pane, which every world has.
+  world?: WorldInit
+  // Calls answered otherwise, by the start of their argv joined with spaces (`hc ls`).
   instead?: Record<string, Instead>
-}
-
-// A stand-in for an agent of another main session: its side agent for x-ab12, in its own pane.
-const THEIRS: FakePane = { terminalId: 'term-35', agent: { name: 'tp-x-ab12', status: 'idle' } }
-
-function answer(result: unknown): ProcessRunResult {
-  return written(0, JSON.stringify({ id: 'cli', result }), '')
-}
-
-function refusal(code: string, message = `${code} (faked)`): ProcessRunResult {
-  return written(1, '', JSON.stringify({ error: { code, message }, id: 'cli' }))
 }
 
 function written(exitCode: number, stdout: string, stderr: string): ProcessRunResult {
@@ -63,108 +57,36 @@ function written(exitCode: number, stdout: string, stderr: string): ProcessRunRe
 
 let clockBase = 0
 
-function fake(world: World = {}) {
+function fake(given: Fake = {}) {
   forgetRole()
   clockBase += 3_600_000
   const now = clockBase
-  const seen = { runs: [] as string[][], timeouts: [] as (number | undefined)[], toasts: [] as string[] }
-  const store = new Map<string, unknown>(Object.entries(world.store ?? {}))
-  const panes = new Map<string, FakePane>()
-  for (const [id, pane] of Object.entries(world.panes ?? {})) panes.set(id, { ...pane, agent: pane.agent && { ...pane.agent } })
-  const starts = [...(world.starts ?? [])]
-  // herdr never gives a closed pane's id again: a split takes the next id never used.
-  const used = new Set(panes.keys())
-  let made = 1
-
-  const info = (id: string, pane: FakePane) => ({
-    pane_id: id,
-    terminal_id: pane.terminalId,
-    agent_status: pane.agent?.status ?? 'unknown',
+  const base = given.world ?? {}
+  const world = new HerdrWorld({
+    ...base,
+    terminals: { [MAIN]: { argv: ['claude'] }, ...base.terminals },
+    panes: { p1: MAIN, ...base.panes },
   })
-  const agentNamed = (name: string | undefined) => [...panes].find(([, pane]) => name !== undefined && pane.agent?.name === name)
-  // As herdr lists agents: an unnamed one has no `name`.
-  const listed = () =>
-    [...panes].flatMap(([id, pane]) => (pane.agent === undefined ? [] : [{ ...(pane.agent.name === undefined ? {} : { name: pane.agent.name }), ...info(id, pane) }]))
-
-  const herdr = (args: string[]): ProcessRunResult => {
-    const [group, verb, ...rest] = args
-    const label = `${group} ${verb}`
-    const instead = world.instead?.[`${label} ${rest.at(-1)}`] ?? world.instead?.[label]
-    if (instead !== undefined && 'rejects' in instead) throw instead.rejects
-    if (instead !== undefined) return instead
-    switch (label) {
-      case 'pane get': {
-        const pane = panes.get(rest[0] ?? '')
-        return pane ? answer({ pane: info(rest[0] ?? '', pane), type: 'pane_info' }) : refusal('pane_not_found')
-      }
-      case 'pane split': {
-        do {
-          made += 1
-        } while (used.has(`w1:p${made}`))
-        const id = `w1:p${made}`
-        const pane = { terminalId: `term-${made}` }
-        used.add(id)
-        panes.set(id, pane)
-        return answer({ pane: info(id, pane), type: 'pane_info' })
-      }
-      case 'pane close':
-        return panes.delete(rest[0] ?? '') ? answer({ type: 'ok' }) : refusal('pane_not_found')
-      case 'pane process-info': {
-        const pane = panes.get(rest[1] ?? '')
-        if (!pane) return refusal('pane_not_found')
-        const foreground = pane.agent === undefined ? [SHELL] : [SHELL, NATIVE_CLAUDE]
-        return answer({ process_info: { foreground_processes: foreground, pane_id: rest[1] }, type: 'pane_process_info' })
-      }
-      case 'agent list':
-        return answer({ agents: listed(), type: 'agent_list' })
-      case 'agent get': {
-        const found = agentNamed(rest[0])
-        if (!found) return refusal('agent_not_found', `agent target ${rest[0]} not found`)
-        const [id, pane] = found
-        return answer({ agent: { ...info(id, pane), name: rest[0] }, type: 'agent_info' })
-      }
-      case 'agent focus':
-        return agentNamed(rest[0]) ? answer({ type: 'ok' }) : refusal('agent_not_found', `agent target ${rest[0]} not found`)
-      case 'agent start': {
-        const [name = '', , , , paneId = ''] = rest
-        const pane = panes.get(paneId)
-        // herdr names are unique among live agents, and an agent starts only at a shell prompt.
-        if (!pane) return refusal('pane_not_found')
-        if (agentNamed(name)) return refusal('agent_name_taken', `an agent named ${name} is running`)
-        if (pane.agent !== undefined) return refusal('pane_not_shell', `pane ${paneId} is not at a shell prompt`)
-        const outcome = starts.shift() ?? 'ok'
-        if (outcome === 'ok') {
-          pane.agent = { name, status: 'idle' }
-          return answer({ agent: { ...info(paneId, pane), name }, argv: ['claude'], type: 'agent_started' })
-        }
-        if (outcome.code === 'agent_not_ready') pane.agent = { name, status: 'blocked' }
-        return refusal(outcome.code, outcome.message)
-      }
-      case 'agent send-keys':
-      case 'agent wait':
-      case 'agent prompt': {
-        const found = agentNamed(rest[0])
-        if (!found) return refusal('agent_not_found')
-        const [, pane] = found
-        if (verb === 'wait') pane.agent = { name: rest[0], status: 'idle' }
-        if (verb === 'prompt' && rest[1] === '/exit') pane.agent = undefined
-        return answer({ type: 'ok' })
-      }
-      default:
-        return refusal('unknown_command')
-    }
-  }
+  const seen = { toasts: [] as string[], others: [] as string[][] }
+  const store = new Map<string, unknown>(Object.entries(given.store ?? {}))
 
   const run = async (argv: readonly string[], init?: ProcessRunInit): Promise<ProcessRunResult> => {
-    seen.runs.push([...argv])
-    seen.timeouts.push(init?.timeoutMs)
-    if (argv[0] === 'herdr') return herdr(argv.slice(1))
-    if (argv[0] === '/usr/bin/uuidgen') return written(0, `${UUID}\n`, '')
-    return refusal('unknown_command')
+    const key = Object.keys(given.instead ?? {}).find(start => argv.join(' ').startsWith(start))
+    if (key !== undefined) {
+      world.runs.push([...argv])
+      world.timeouts.push(init?.timeoutMs)
+      const instead = given.instead?.[key] as Instead
+      if ('rejects' in instead) throw instead.rejects
+      return instead
+    }
+    const answered = await world.run(argv, init)
+    if (answered !== undefined) return answered
+    seen.others.push([...argv])
+    return written(127, '', `${argv[0]}: not faked`)
   }
 
   const $ = {
-    env: { get: async (name: string) => (world.env ?? ENV)[name] },
+    env: { get: async (name: string) => (given.env ?? ENV)[name] },
     session: { root: async () => '/repo', surfaces: async () => ['terminal'] },
     fs: {
       stat: async (path: string): Promise<FsStat> => {
@@ -180,6 +102,7 @@ function fake(world: World = {}) {
       delete: async (key: string) => {
         store.delete(key)
       },
+      keys: async () => [...store.keys()],
     },
     state: {
       get: async () => ({ value: undefined, version: 0 }),
@@ -193,31 +116,54 @@ function fake(world: World = {}) {
     },
     process: { run },
   }
-  return { $: $ as unknown as EngineInterface, seen, store, panes }
+  return { $: $ as unknown as EngineInterface, world, seen, store }
 }
 
-// Each call a stand-in saw, in short: `pane get w1:p2`, `pane split x-cd34` (the ticket the pane is
-// split for), `agent start w1:p2 tp-x-ab12 --session-id <id>`, ...
 function steps(f: ReturnType<typeof fake>): string[] {
-  return f.seen.runs.map(argv => {
-    if (argv[0] === '/usr/bin/uuidgen') return 'uuidgen'
-    const [, group, verb, ...rest] = argv
-    if (verb === 'split') return `pane split ${rest.find(arg => arg.startsWith('TICKET_PANES_TICKET='))?.replace('TICKET_PANES_TICKET=', '')}`
-    if (verb === 'start') {
-      const args = rest.slice(rest.indexOf('--') + 1)
-      return `agent start ${rest[4]} ${rest[0]} ${args[0]} ${args[1]}`
-    }
-    if (verb === 'process-info') return `pane process-info ${rest[1]}`
-    return [group, verb, ...rest].join(' ')
-  })
+  return f.world.steps()
 }
 
-// The calls that change something in herdr: everything but the looks (`pane get`, `agent get`,
-// `agent list`, `pane process-info`).
-const CHANGING = /^(uuidgen|pane split|pane close|agent start|agent focus|agent send-keys|agent wait|agent prompt)\b/
+// The calls that change something in Herdr: everything but the looks (`hc get`, `hc ls`,
+// `app ls`) and `hc wait`.
+const CHANGING = /^(uuidgen|app pane\.split|app pane\.close|app pane\.resize|app agent\.focus|hc label|hc keys|hc send)\b/
 
 function changes(f: ReturnType<typeof fake>): string[] {
   return steps(f).filter(step => CHANGING.test(step))
+}
+
+// The lookup of the live agent named `name` (E3).
+function listed(name: string): string {
+  return `hc ls --label ${AGENT_LABEL}=${name}`
+}
+
+// launch's steps for side agent `name` in pane p<n> showing terminal t<n>, split from a main
+// session 200 columns wide: a new session id when `isFresh`, the main pane looked up, the split,
+// the label, the narrowing (both widths read until settled, a 120 px probe, widths read again, the
+// rest of the way: 200 px to 30% of the width), the wait for Claude and the look at how it started.
+function launchSteps(n: number, name: string, isFresh: boolean): string[] {
+  const [pane, terminal] = [`p${n}`, `t${n}`]
+  const settle = [`hc get ${terminal}`, `hc get ${MAIN}`, `hc get ${terminal}`, `hc get ${MAIN}`]
+  return [
+    ...(isFresh ? ['uuidgen'] : []),
+    'app ls',
+    'app pane.split p1 right',
+    `hc label ${terminal} ${AGENT_LABEL}=${name}`,
+    ...settle,
+    `app pane.resize ${pane} right 120`,
+    ...settle,
+    `app pane.resize ${pane} right 200`,
+    `hc wait ${terminal}`,
+    `hc get ${terminal}`,
+  ]
+}
+
+// The changing part of launchSteps.
+function launchChanges(n: number, name: string, isFresh: boolean): string[] {
+  return launchSteps(n, name, isFresh).filter(step => CHANGING.test(step))
+}
+
+function recordOf(ticketId: string, n: number): SideRecord {
+  return { ticketId, paneId: `p${n}`, paneTerminalId: `t${n}`, agentName: `tp-${ticketId}` }
 }
 
 async function failure(promise: Promise<unknown>): Promise<SidePaneError> {
@@ -233,213 +179,266 @@ async function failure(promise: Promise<unknown>): Promise<SidePaneError> {
 
 test('AC: with no record, a click launches the ticket in a new side pane and returns opened', async () => {
   const f = fake()
-  expect(await openSidePane(f.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'w1:p2' })
-  expect(steps(f)).toEqual(['agent list', 'uuidgen', 'pane split x-ab12', `agent start w1:p2 tp-x-ab12 --session-id ${NEW_ID}`])
+  expect(await openSidePane(f.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'p2' })
+  expect(steps(f)).toEqual([listed('tp-x-ab12'), ...launchSteps(2, 'tp-x-ab12', true)])
   expect(f.store.get(KEY)).toStrictEqual(AB12)
+  // The side pane is narrowed to 30% of the width, at least 44 columns.
+  expect(f.world.terminals.get('t2')?.cols).toBe(60)
+  expect(f.world.splitArgvs()[0]).toEqual([
+    '/bin/sh',
+    '-c',
+    'cd -- "$0" && exec "$@"',
+    '/repo',
+    'env',
+    'TICKET_PANES_TICKET=x-ab12',
+    `TICKETS_DIR=${DIR}`,
+    'TICKET_PANES_CWD=/repo',
+    'CLAUDE_SIDE_SESSION=ticket-panes',
+    'claude',
+    '--session-id',
+    NEW_ID,
+    '-n',
+    'ticket x-ab12',
+  ])
   // A record whose side pane is no longer ours counts as none: readSide drops it, and the pane is
   // left alone.
-  const gone = fake({ store: { [KEY]: AB12 }, panes: { 'w1:p2': { terminalId: 'term-9' } } })
-  expect(await openSidePane(gone.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'w1:p3' })
-  expect(steps(gone)).toEqual(['pane get w1:p2', 'agent list', 'uuidgen', 'pane split x-ab12', `agent start w1:p3 tp-x-ab12 --session-id ${NEW_ID}`])
-  expect(gone.panes.has('w1:p2')).toBe(true)
+  const stranger = fake({ store: { [KEY]: AB12 }, world: { terminals: { t9: WATCH }, panes: { p2: 't9' } } })
+  expect(await openSidePane(stranger.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'p10' })
+  expect(steps(stranger)).toEqual(['app ls', listed('tp-x-ab12'), ...launchSteps(10, 'tp-x-ab12', true)])
+  expect(stranger.world.panes.get('p2')).toBe('t9')
+  expect(stranger.store.get(KEY)).toStrictEqual(recordOf('x-ab12', 10))
 })
 
-test('an unnamed agent, or one named for another ticket, is not the clicked ticket\'s', async () => {
+test('an unlabeled agent, or one labeled for another ticket, is not the clicked ticket\'s', async () => {
   const f = fake({
-    panes: { 'w3:p5': { terminalId: 'term-35', agent: { status: 'idle' } }, 'w3:p6': { terminalId: 'term-36', agent: { name: 'tp-x-cd34', status: 'idle' } } },
+    world: { terminals: { t5: { status: 'idle', argv: ['claude'] }, t6: agent('tp-x-cd34', 'idle') }, panes: { p5: 't5', p6: 't6' } },
   })
-  expect(await openSidePane(f.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'w1:p2' })
-  expect(changes(f)).toEqual(['uuidgen', 'pane split x-ab12', `agent start w1:p2 tp-x-ab12 --session-id ${NEW_ID}`])
+  expect(await openSidePane(f.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'p7' })
+  expect(changes(f)).toEqual(launchChanges(7, 'tp-x-ab12', true))
 })
 
-test('an agent list that herdr answers without a list of agents, or without the agent\'s pane, shows none', async () => {
-  const answers = [
-    answer({ type: 'agent_list' }),
-    answer({ agents: 'tp-x-ab12', type: 'agent_list' }),
-    answer(null),
-    written(0, 'not json', ''),
-    answer({ agents: [{ name: 'tp-x-ab12', pane_id: 7 }], type: 'agent_list' }),
-  ]
-  for (const listing of answers) {
-    const f = fake({ instead: { 'agent list': listing } })
-    expect(await openSidePane(f.$, 'x-ab12'), listing.stdout).toStrictEqual({ kind: 'opened', paneId: 'w1:p2' })
+test('a labeled terminal that has finished is no agent for the ticket', async () => {
+  const f = fake({ world: { terminals: { t5: { ...ENDED, labels: { [AGENT_LABEL]: 'tp-x-ab12' } } } } })
+  expect(await openSidePane(f.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'p6' })
+})
+
+test('an hc ls entry without a live address shows no agent', async () => {
+  const entries = [[{ state: 'live' }], [{ address: 7, state: 'live' }], [{ address: 't5', state: 'finished' }], []]
+  for (const terminals of entries) {
+    const f = fake({ instead: { 'hc ls': written(0, JSON.stringify({ terminals }), '') } })
+    expect(await openSidePane(f.$, 'x-ab12'), JSON.stringify(terminals)).toStrictEqual({ kind: 'opened', paneId: 'p2' })
   }
 })
 
 test('a launch that fails rejects with its SidePaneError, for the noun to report (D13)', async () => {
-  const f = fake({ instead: { 'pane split': refusal('no_room', 'no room to split w1:p1') } })
-  expect((await failure(openSidePane(f.$, 'x-ab12'))).message).toBe('pane split: no room to split w1:p1')
+  const f = fake({ world: { fails: { 'app pane.split': { message: 'no room to split p1' } } } })
+  expect((await failure(openSidePane(f.$, 'x-ab12'))).message).toBe('pane split: no room to split p1')
+  expect(f.store.has(KEY)).toBe(false)
+})
+
+test('a label hc refuses counts as a failed start: the pane closes and nothing is recorded', async () => {
+  const f = fake({ world: { fails: { 'hc label': { kind: 'finished', message: 'terminal t2 has finished' } } } })
+  const error = await failure(openSidePane(f.$, 'x-ab12'))
+  expect(error.step).toBe('agent start')
+  expect(error.message).toBe('agent start: hc label: terminal t2 has finished')
+  expect(changes(f)).toEqual(['uuidgen', 'app pane.split p1 right', `hc label t2 ${AGENT_LABEL}=tp-x-ab12`, 'app pane.close p2'])
+  expect(f.world.panes.has('p2')).toBe(false)
   expect(f.store.has(KEY)).toBe(false)
 })
 
 // ---------- steps 2 and 3: the record shows the ticket ----------
 
 test('AC: with the record showing the ticket and its agent live, a click focuses that agent and returns focused-own', async () => {
-  for (const status of ['idle', 'working', 'blocked']) {
-    const f = fake({ store: { [KEY]: AB12 }, panes: { 'w1:p2': { terminalId: 'term-2', agent: { name: 'tp-x-ab12', status } } } })
-    expect(await openSidePane(f.$, 'x-ab12'), status).toStrictEqual({ kind: 'focused-own', paneId: 'w1:p2' })
-    expect(steps(f), status).toEqual(['pane get w1:p2', 'agent get tp-x-ab12', 'agent list', 'agent focus tp-x-ab12'])
-    expect(f.seen.timeouts).toEqual([10_000, 10_000, 10_000, 10_000])
+  for (const status of ['idle', 'working', 'blocked'] as Status[]) {
+    const f = fake({ store: { [KEY]: AB12 }, world: { terminals: { t2: agent('tp-x-ab12', status) }, panes: { p2: 't2' } } })
+    expect(await openSidePane(f.$, 'x-ab12'), status).toStrictEqual({ kind: 'focused-own', paneId: 'p2' })
+    expect(steps(f), status).toEqual(['app ls', 'hc get t2', listed('tp-x-ab12'), 'app agent.focus t2'])
+    expect(f.world.stepTimeouts()).toEqual([10_000, 10_000, 10_000, 10_000])
     expect(f.store.get(KEY)).toStrictEqual(AB12)
   }
 })
 
-test('AC: after the side Claude exited and closed its panes, a click on its ticket splits a fresh pane that resumes the recorded conversation', async () => {
-  // The side session closed its pane and the activity pane below it as it ended; the record
-  // still names both.
-  const f = fake({ store: { [KEY]: AB12_ACTIVITY, ...AB12_SESSION } })
-  expect(await openSidePane(f.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'w1:p2' })
-  expect(steps(f)).toEqual(['pane get w1:p2', 'pane get w1:p3', 'agent list', 'pane split x-ab12', 'agent start w1:p2 tp-x-ab12 --resume S1'])
-  expect(f.store.get(KEY)).toStrictEqual(AB12)
+test('AC: after the side Claude exited and its panes closed, a click on its ticket splits a fresh pane that resumes the recorded conversation', async () => {
+  // The side pane closed as its Claude ended, and the activity pane below it as the side session
+  // left; hc still keeps both terminals as finished. The record still names both panes.
+  const f = fake({ store: { [KEY]: AB12_ACTIVITY, ...AB12_SESSION }, world: { terminals: { t2: ENDED, t3: { ...WATCH, state: 'finished' } } } })
+  expect(await openSidePane(f.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'p4' })
+  expect(steps(f)).toEqual(['app ls', 'app ls', listed('tp-x-ab12'), ...launchSteps(4, 'tp-x-ab12', false)])
+  expect(f.world.splitArgvs()[0]?.slice(-4)).toEqual(['--resume', 'S1', '-n', 'ticket x-ab12'])
+  expect(f.store.get(KEY)).toStrictEqual(recordOf('x-ab12', 4))
 })
 
-test('AC: with the record\'s pane still open on its shell and its agent exited, a click closes its panes and splits a fresh one that resumes the conversation', async () => {
-  // A Claude that crashed or was killed, or a close that failed as it exited: no in-pane restart.
-  const f = fake({ store: { [KEY]: AB12_ACTIVITY, ...AB12_SESSION }, panes: { 'w1:p2': { terminalId: 'term-2' }, 'w1:p3': { terminalId: 'term-3' } } })
-  expect(await openSidePane(f.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'w1:p4' })
+test('AC: with the record\'s pane still open and its agent exited, a click closes its panes and splits a fresh one that resumes the conversation', async () => {
+  // A Claude that crashed or was killed while its pane stayed, or a close that failed as it exited.
+  const f = fake({
+    store: { [KEY]: AB12_ACTIVITY, ...AB12_SESSION },
+    world: { terminals: { t2: ENDED, t3: WATCH }, panes: { p2: 't2', p3: 't3' } },
+  })
+  expect(await openSidePane(f.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'p4' })
   expect(steps(f)).toEqual([
-    'pane get w1:p2',
-    'pane get w1:p3',
-    'agent get tp-x-ab12',
-    'agent list',
-    'pane close w1:p3',
-    'pane close w1:p2',
-    'pane split x-ab12',
-    'agent start w1:p4 tp-x-ab12 --resume S1',
+    'app ls',
+    'app ls',
+    'hc get t2',
+    listed('tp-x-ab12'),
+    listed('tp-x-ab12'),
+    'app pane.close p3',
+    'app pane.close p2',
+    ...launchSteps(4, 'tp-x-ab12', false),
   ])
-  const split = f.seen.runs.find(argv => argv[2] === 'split') ?? []
-  expect(split[split.indexOf('--ratio') + 1]).toBe('0.7')
-  expect([...f.panes.keys()]).toEqual(['w1:p4'])
-  expect(f.store.get(KEY)).toStrictEqual({ ...AB12, paneId: 'w1:p4', paneTerminalId: 'term-4' })
-  // Claude starting there on a question is still opened, and says it waits.
-  const asks = fake({ store: { [KEY]: AB12 }, panes: { 'w1:p2': { terminalId: 'term-2' } }, starts: [{ code: 'agent_not_ready' }] })
-  expect(await openSidePane(asks.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'w1:p3', waiting: true })
-  expect(changes(asks)).toEqual(['pane close w1:p2', 'uuidgen', 'pane split x-ab12', `agent start w1:p3 tp-x-ab12 --session-id ${NEW_ID}`])
+  expect([...f.world.panes.keys()]).toEqual(['p1', 'p4'])
+  expect(f.store.get(KEY)).toStrictEqual(recordOf('x-ab12', 4))
+  // A live terminal in the pane that no longer carries the agent's label counts as exited too.
+  const relabeled = fake({ store: { [KEY]: AB12 }, world: { terminals: { t2: { status: 'idle', argv: ['claude'] } }, panes: { p2: 't2' } } })
+  expect(await openSidePane(relabeled.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'p3' })
+  expect(changes(relabeled)).toEqual(['app pane.close p2', ...launchChanges(3, 'tp-x-ab12', true)])
+  // Claude starting there on a question is still opened, and says it waits (D15).
+  const asks = fake({ store: { [KEY]: AB12 }, world: { terminals: { t2: ENDED }, panes: { p2: 't2' }, starts: ['blocked'] } })
+  expect(await openSidePane(asks.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'p3', waiting: true })
+  expect(changes(asks)).toEqual(['app pane.close p2', ...launchChanges(3, 'tp-x-ab12', true)])
+  expect(asks.seen.toasts).toEqual(['x-ab12 needs an answer in the side pane'])
+  expect(asks.store.get(KEY)).toStrictEqual(recordOf('x-ab12', 3))
 })
 
-test('a focus herdr refuses rejects with a SidePaneError naming agent focus', async () => {
-  const live = { 'w1:p2': { terminalId: 'term-2', agent: { name: 'tp-x-ab12', status: 'idle' } } }
-  const own = fake({ store: { [KEY]: AB12 }, panes: live, instead: { 'agent focus': refusal('server_error', 'herdr failed (faked)') } })
+test('a focus the window refuses rejects with a SidePaneError naming agent focus', async () => {
+  const own = fake({
+    store: { [KEY]: AB12 },
+    world: { terminals: { t2: agent('tp-x-ab12', 'idle') }, panes: { p2: 't2' }, fails: { 'app agent.focus': { message: 'focus failed (faked)' } } },
+  })
   const error = await failure(openSidePane(own.$, 'x-ab12'))
   expect(error.step).toBe('agent focus')
-  expect(error.message).toBe('agent focus: herdr failed (faked)')
+  expect(error.message).toBe('agent focus: focus failed (faked)')
   // The same for an agent outside the record; nothing is launched in its place.
-  const foreign = fake({ panes: { 'w3:p5': THEIRS }, instead: { 'agent focus': { rejects: new Error('process.run: herdr agent focus ran past its timeout') } } })
-  expect((await failure(openSidePane(foreign.$, 'x-ab12'))).message).toBe('agent focus: process.run: herdr agent focus ran past its timeout')
-  expect(changes(foreign)).toEqual(['agent focus tp-x-ab12'])
+  const foreign = fake({ world: { ...THEIRS, fails: { 'app agent.focus': 'rejects' } } })
+  expect((await failure(openSidePane(foreign.$, 'x-ab12'))).message).toBe('agent focus: process.run: herdr-app agent.focus ran past its timeout')
+  expect(changes(foreign)).toEqual(['app agent.focus t35'])
 })
 
 // ---------- steps 2 and 4: the record shows another ticket ----------
 
 test('AC: with the record showing another ticket whose agent exited, a click closes its panes and launches the clicked one', async () => {
-  const f = fake({ store: { [KEY]: AB12_ACTIVITY }, panes: { 'w1:p2': { terminalId: 'term-2' }, 'w1:p3': { terminalId: 'term-3' } } })
-  expect(await openSidePane(f.$, 'x-cd34')).toStrictEqual({ kind: 'opened', paneId: 'w1:p4' })
+  const f = fake({ store: { [KEY]: AB12_ACTIVITY }, world: { terminals: { t2: ENDED, t3: WATCH }, panes: { p2: 't2', p3: 't3' } } })
+  expect(await openSidePane(f.$, 'x-cd34')).toStrictEqual({ kind: 'opened', paneId: 'p4' })
   expect(steps(f)).toEqual([
-    'pane get w1:p2',
-    'pane get w1:p3',
-    'agent get tp-x-ab12',
-    'agent list',
-    'pane close w1:p3',
-    'pane close w1:p2',
-    'uuidgen',
-    'pane split x-cd34',
-    `agent start w1:p4 tp-x-cd34 --session-id ${NEW_ID}`,
+    'app ls',
+    'app ls',
+    'hc get t2',
+    listed('tp-x-cd34'),
+    listed('tp-x-ab12'),
+    'app pane.close p3',
+    'app pane.close p2',
+    ...launchSteps(4, 'tp-x-cd34', true),
   ])
-  // Each call has a time of its own: 10 s, and 45 s for launch's agent start.
-  expect(f.seen.timeouts).toEqual([...Array(8).fill(10_000), 45_000])
-  expect([...f.panes.keys()]).toEqual(['w1:p4'])
-  expect(f.store.get(KEY)).toStrictEqual({ ticketId: 'x-cd34', paneId: 'w1:p4', paneTerminalId: 'term-4', agentName: 'tp-x-cd34' })
+  // Each call has a time of its own: 10 s, and 45 s for launch's wait for Claude.
+  const waitAt = steps(f).indexOf('hc wait t4')
+  expect(f.world.stepTimeouts()).toEqual(steps(f).map((_, at) => (at === waitAt ? 45_000 : 10_000)))
+  expect([...f.world.panes.keys()]).toEqual(['p1', 'p4'])
+  expect(f.store.get(KEY)).toStrictEqual(recordOf('x-cd34', 4))
   // With no activity pane, only the side pane closes.
-  const plain = fake({ store: { [KEY]: AB12 }, panes: { 'w1:p2': { terminalId: 'term-2' } } })
-  expect(await openSidePane(plain.$, 'x-cd34')).toStrictEqual({ kind: 'opened', paneId: 'w1:p3' })
-  expect(changes(plain)).toEqual(['pane close w1:p2', 'uuidgen', 'pane split x-cd34', `agent start w1:p3 tp-x-cd34 --session-id ${NEW_ID}`])
+  const plain = fake({ store: { [KEY]: AB12 }, world: { terminals: { t2: ENDED }, panes: { p2: 't2' } } })
+  expect(await openSidePane(plain.$, 'x-cd34')).toStrictEqual({ kind: 'opened', paneId: 'p3' })
+  expect(changes(plain)).toEqual(['app pane.close p2', ...launchChanges(3, 'tp-x-cd34', true)])
 })
 
 test('closing a side pane whose agent exited sends nothing to an agent that took its name since', async () => {
-  // Another main session's side agent for x-ab12, started after ours exited, holds the name.
-  const theirs: FakePane = { terminalId: 'term-51', agent: { name: 'tp-x-ab12', status: 'working' } }
-  const f = fake({ store: { [KEY]: AB12 }, panes: { 'w1:p2': { terminalId: 'term-2' }, 'w5:p1': theirs } })
-  expect(await openSidePane(f.$, 'x-cd34')).toStrictEqual({ kind: 'opened', paneId: 'w1:p3' })
-  expect(steps(f).filter(step => step.includes('tp-x-ab12') || step.includes('w5:p1'))).toEqual(['agent get tp-x-ab12'])
-  expect(f.panes.get('w5:p1')).toStrictEqual(theirs)
+  // Another main session's side agent for x-ab12, started after ours exited, carries the label.
+  const f = fake({
+    store: { [KEY]: AB12 },
+    world: { terminals: { t2: ENDED, t51: agent('tp-x-ab12', 'working') }, panes: { p2: 't2', p51: 't51' } },
+  })
+  expect(await openSidePane(f.$, 'x-cd34')).toStrictEqual({ kind: 'opened', paneId: 'p52' })
+  expect(steps(f).filter(step => step.includes('t51') || step.includes('p51'))).toEqual([])
+  expect(f.world.panes.get('p51')).toBe('t51')
+  expect(f.world.terminals.get('t51')?.status).toBe('working')
 })
 
 test('a side pane that will not close still gives way to the clicked ticket, as herdr.ts closes', async () => {
-  const f = fake({ store: { [KEY]: AB12 }, panes: { 'w1:p2': { terminalId: 'term-2' } }, instead: { 'pane close': refusal('server_error') } })
-  expect(await openSidePane(f.$, 'x-cd34')).toStrictEqual({ kind: 'opened', paneId: 'w1:p3' })
-  expect(changes(f)).toEqual(['pane close w1:p2', 'uuidgen', 'pane split x-cd34', `agent start w1:p3 tp-x-cd34 --session-id ${NEW_ID}`])
+  const f = fake({
+    store: { [KEY]: AB12 },
+    world: { terminals: { t2: ENDED }, panes: { p2: 't2' }, fails: { 'app pane.close': { message: 'close failed (faked)' } } },
+  })
+  expect(await openSidePane(f.$, 'x-cd34')).toStrictEqual({ kind: 'opened', paneId: 'p3' })
+  expect(changes(f)).toEqual(['app pane.close p2', ...launchChanges(3, 'tp-x-cd34', true)])
 })
 
 test('AC: with the record showing another ticket whose agent is working, a click returns declined and changes nothing', async () => {
-  const live: FakePane = { terminalId: 'term-2', agent: { name: 'tp-x-ab12', status: 'working' } }
-  const f = fake({ store: { [KEY]: AB12 }, panes: { 'w1:p2': live } })
+  const f = fake({ store: { [KEY]: AB12 }, world: { terminals: { t2: agent('tp-x-ab12', 'working') }, panes: { p2: 't2' } } })
   expect(await openSidePane(f.$, 'x-cd34')).toStrictEqual({ kind: 'declined' })
-  // True of the stub and of the real decideSwitch, which reads the agent's status and toasts.
   expect(changes(f)).toEqual([])
-  expect(f.panes.get('w1:p2')).toStrictEqual(live)
+  expect(f.seen.toasts).toEqual(['x-ab12 is still working; click again to switch anyway'])
+  expect(f.world.panes.get('p2')).toBe('t2')
+  expect(f.world.terminals.get('t2')?.state).toBe('live')
   expect(f.store.get(KEY)).toStrictEqual(AB12)
 })
 
-// The stub declines every click, so this passes with it either way; with Task 2.3's decideSwitch,
-// which switches from an idle agent, it fails when the click does not go to decideSwitch.
-test('a click on another ticket while the side agent is live answers what decideSwitch answers for it', async () => {
-  for (const status of ['idle', 'working']) {
-    const world = (): World => ({ store: { [KEY]: AB12 }, panes: { 'w1:p2': { terminalId: 'term-2', agent: { name: 'tp-x-ab12', status } } } })
-    const direct = fake(world())
+test('D3: a click on another ticket while the side agent is live answers what decideSwitch answers for it', async () => {
+  for (const status of ['idle', 'working'] as Status[]) {
+    const given = (): Fake => ({ store: { [KEY]: AB12 }, world: { terminals: { t2: agent('tp-x-ab12', status) }, panes: { p2: 't2' } } })
+    const direct = fake(given())
     const decided = await decideSwitch(direct.$, { ...AB12, sideAgentLive: true }, 'x-cd34')
-    const routed = fake(world())
+    const routed = fake(given())
     expect(await openSidePane(routed.$, 'x-cd34'), status).toStrictEqual(decided)
-    expect([...routed.panes.keys()], status).toEqual([...direct.panes.keys()])
+    expect([...routed.world.panes], status).toEqual([...direct.world.panes])
     expect(routed.store.get(KEY), status).toStrictEqual(direct.store.get(KEY))
   }
 })
 
 // ---------- step 1: an agent for the ticket outside the record ----------
 
-test('AC: a live agent named for the ticket outside the record is focused, nothing is launched, and the click returns focused-foreign', async () => {
-  const cases: [string, World, string][] = [
-    ['no record', { panes: { 'w3:p5': THEIRS } }, 'w3:p5'],
-    // Our pane shows x-ab12, but its agent exited; the name is held in another pane.
-    ['our agent exited', { store: { [KEY]: AB12 }, panes: { 'w1:p2': { terminalId: 'term-2' }, 'w3:p5': THEIRS } }, 'w3:p5'],
+test('AC: E11: a live agent labeled for the ticket outside the record is focused, nothing is launched, and the click returns focused-foreign', async () => {
+  const cases: [string, Fake, string][] = [
+    ['no record', { world: THEIRS }, 'p35'],
+    // Our pane showed x-ab12, but its agent exited; the label is carried in another pane.
+    ['our agent exited', { store: { [KEY]: AB12 }, world: { terminals: { t2: ENDED, ...THEIRS.terminals }, panes: { p2: 't2', ...THEIRS.panes } } }, 'p35'],
     // Our pane shows x-cd34, live: no switch is asked for.
     [
       'another ticket live',
-      { store: { [KEY]: CD34 }, panes: { 'w1:p2': { terminalId: 'term-2', agent: { name: 'tp-x-cd34', status: 'working' } }, 'w3:p5': THEIRS } },
-      'w3:p5',
+      { store: { [KEY]: CD34 }, world: { terminals: { t2: agent('tp-x-cd34', 'working'), ...THEIRS.terminals }, panes: { p2: 't2', ...THEIRS.panes } } },
+      'p35',
     ],
-    // An agent of the ticket's name in our side pane, while the record names another agent there.
-    ['another name recorded', { store: { [KEY]: CD34 }, panes: { 'w1:p2': { terminalId: 'term-2', agent: { name: 'tp-x-ab12', status: 'idle' } } } }, 'w1:p2'],
-    // Our pane shows x-cd34, live, but agent get missed it: focusing the clicked ticket's agent
+    // An agent labeled for the ticket in our side pane, while the record names another agent there.
+    ['another name recorded', { store: { [KEY]: CD34 }, world: { terminals: { t2: agent('tp-x-ab12', 'idle') }, panes: { p2: 't2' } } }, 'p2'],
+    // Our pane shows x-cd34, live, but hc get missed it: focusing the clicked ticket's agent
     // touches nothing of ours, so step 1 still comes first.
     [
-      'agent get missed our live agent',
+      'hc get missed our live agent',
       {
         store: { [KEY]: CD34 },
-        panes: { 'w1:p2': { terminalId: 'term-2', agent: { name: 'tp-x-cd34', status: 'working' } }, 'w3:p5': THEIRS },
-        instead: { 'agent get': refusal('agent_not_found', 'agent target tp-x-cd34 not found') },
+        world: {
+          terminals: { t2: agent('tp-x-cd34', 'working'), ...THEIRS.terminals },
+          panes: { p2: 't2', ...THEIRS.panes },
+          fails: { 'hc get t2': { kind: 'not_found', message: 'no terminal t2' } },
+        },
       },
-      'w3:p5',
+      'p35',
     ],
   ]
-  for (const [label, world, paneId] of cases) {
-    const f = fake(world)
+  for (const [label, given, paneId] of cases) {
+    const f = fake(given)
     expect(await openSidePane(f.$, 'x-ab12'), label).toStrictEqual({ kind: 'focused-foreign', paneId })
-    expect(changes(f), label).toEqual(['agent focus tp-x-ab12'])
-    expect(f.store.get(KEY), label).toStrictEqual(world.store?.[KEY])
+    expect(changes(f), label).toEqual([`app agent.focus t${paneId.slice(1)}`])
+    expect(f.store.get(KEY), label).toStrictEqual(given.store?.[KEY])
   }
+  // Without a record: the lookup, the focus, then the window look for the pane it is in.
+  const plain = fake({ world: THEIRS })
+  await openSidePane(plain.$, 'x-ab12')
+  expect(steps(plain)).toEqual([listed('tp-x-ab12'), 'app agent.focus t35', 'app ls'])
 })
 
-test('an agent list herdr does not give stops the click before anything changes', async () => {
-  const cases: [Instead, string][] = [
-    [{ rejects: new Error('process.run: herdr agent list ran past its timeout') }, 'agent list: process.run: herdr agent list ran past its timeout'],
-    [{ rejects: 'herdr is not installed' }, 'agent list: herdr is not installed'],
-    [refusal('server_error', 'herdr failed (faked)'), 'agent list: herdr failed (faked)'],
-    [written(2, '', '\nusage: herdr agent list\n  more\n'), 'agent list: usage: herdr agent list'],
-    [written(3, '', ''), 'agent list: exit status 3'],
+test('an agent list hc does not give stops the click before anything changes', async () => {
+  const cases: [Fake['instead'] | undefined, WorldInit['fails'] | undefined, string][] = [
+    [undefined, { 'hc ls': 'rejects' }, 'agent list: process.run: hc ls ran past its timeout'],
+    [undefined, { 'hc ls': { kind: 'server', message: 'hc failed (faked)' } }, 'agent list: hc failed (faked)'],
+    [{ 'hc ls': { rejects: 'hc is not installed' } }, undefined, 'agent list: hc is not installed'],
+    [{ 'hc ls': written(2, '', '\nusage: hc ls\n  more\n') }, undefined, 'agent list: usage: hc ls'],
+    [{ 'hc ls': written(3, '', '') }, undefined, 'agent list: exit status 3'],
+    // An answer with no list of terminals is no list.
+    [{ 'hc ls': written(0, JSON.stringify({ machines: [] }), '') }, undefined, 'agent list: hc gave no answer it could read'],
+    [{ 'hc ls': written(0, JSON.stringify({ terminals: 't5' }), '') }, undefined, 'agent list: hc gave no answer it could read'],
+    [{ 'hc ls': written(0, 'not json', '') }, undefined, 'agent list: hc gave no answer it could read'],
   ]
-  for (const [instead, message] of cases) {
+  for (const [instead, fails, message] of cases) {
     // Without the list, this click would close our pane and launch the ticket in a fresh one.
-    const f = fake({ store: { [KEY]: AB12 }, panes: { 'w1:p2': { terminalId: 'term-2' } }, instead: { 'agent list': instead } })
+    const f = fake({ store: { [KEY]: AB12 }, world: { terminals: { t2: ENDED }, panes: { p2: 't2' }, fails }, instead })
     const error = await failure(openSidePane(f.$, 'x-ab12'))
     expect(error.step, message).toBe('agent list')
     expect(error.message).toBe(message)
@@ -448,7 +447,7 @@ test('an agent list herdr does not give stops the click before anything changes'
   }
 })
 
-test('a side agent herdr lists in its pane but agent get missed stops the click before anything changes', async () => {
+test('D13: a side agent hc lists live in its terminal but hc get did not show live stops the click before anything changes', async () => {
   const cases: [string, SideRecord, Record<string, unknown>][] = [
     // Without the stop, the click would close the working agent's pane and resume its conversation
     // in a second Claude.
@@ -457,42 +456,49 @@ test('a side agent herdr lists in its pane but agent get missed stops the click 
     ['another ticket', CD34, {}],
   ]
   for (const [label, record, sessions] of cases) {
-    const live: FakePane = { terminalId: 'term-2', agent: { name: record.agentName, status: 'working' } }
-    // herdr's agent get says not found, but its list shows the agent there.
+    // hc's get says not found, but its list shows the agent there.
     const f = fake({
       store: { [KEY]: record, ...sessions },
-      panes: { 'w1:p2': live },
-      instead: { 'agent get': refusal('agent_not_found', `agent target ${record.agentName} not found`) },
+      world: { terminals: { t2: agent(record.agentName, 'working') }, panes: { p2: 't2' }, fails: { 'hc get t2': { kind: 'not_found', message: 'no terminal t2' } } },
     })
     const error = await failure(openSidePane(f.$, 'x-ab12'))
     expect(error.step, label).toBe('agent get')
-    expect(error.message, label).toBe(`agent get: herdr lists ${record.agentName} in w1:p2 but did not show it there`)
+    expect(error.message, label).toBe(`agent get: hc lists ${record.agentName} as t2 but did not show it live`)
     expect(changes(f), label).toEqual([])
-    expect(f.panes.get('w1:p2'), label).toStrictEqual(live)
+    expect(f.world.panes.get('p2'), label).toBe('t2')
+    expect(f.world.terminals.get('t2')?.state, label).toBe('live')
     expect(f.store.get(KEY), label).toStrictEqual(record)
-    // An agent get herdr does not answer at all stops the click in readSide, before the list.
+    // An hc get that does not answer at all stops the click in readSide, before the list.
     const blind = fake({
       store: { [KEY]: record, ...sessions },
-      panes: { 'w1:p2': live },
-      instead: { 'agent get': { rejects: new Error('process.run: herdr agent get ran past its timeout') } },
+      world: { terminals: { t2: agent(record.agentName, 'working') }, panes: { p2: 't2' }, fails: { 'hc get t2': 'rejects' } },
     })
     const unanswered = await failure(openSidePane(blind.$, 'x-ab12'))
-    expect(unanswered.message, label).toBe('agent get: process.run: herdr agent get ran past its timeout')
-    expect(steps(blind), label).toEqual(['pane get w1:p2', `agent get ${record.agentName}`])
+    expect(unanswered.message, label).toBe('hc get: process.run: hc get ran past its timeout')
+    expect(steps(blind), label).toEqual(['app ls', 'hc get t2'])
     expect(changes(blind), label).toEqual([])
     expect(blind.store.get(KEY), label).toStrictEqual(record)
   }
 })
 
+test('a window look that fails stops the click before anything changes', async () => {
+  const f = fake({ store: { [KEY]: AB12 }, world: { terminals: { t2: ENDED }, panes: { p2: 't2' }, fails: { 'app ls': { message: 'no window (faked)' } } } })
+  const error = await failure(openSidePane(f.$, 'x-ab12'))
+  expect(error.message).toBe('herdr-app ls: no window (faked)')
+  expect(steps(f)).toEqual(['app ls'])
+  expect(f.store.get(KEY)).toStrictEqual(AB12)
+})
+
 // ---------- R4 ----------
 
-test('a side session, or a session not in herdr, opens no side pane and runs no herdr command', async () => {
+test('D12: a side session, or a session not in a Herdr terminal, opens no side pane and runs no Herdr command', async () => {
   const side = fake({ env: { ...ENV, TICKET_PANES_TICKET: 'x-cd34' } })
   const error = await failure(openSidePane(side.$, 'x-ab12'))
+  expect(error.step).toBe('side session')
   expect(error.message).toBe('side session: opens no side pane of its own')
-  expect(side.seen.runs).toEqual([])
+  expect(side.world.runs).toEqual([])
   expect(side.store.size).toBe(0)
   const outside = fake({ env: { TICKETS_DIR: DIR } })
-  expect((await failure(openSidePane(outside.$, 'x-ab12'))).step).toBe('herdr pane')
-  expect(outside.seen.runs).toEqual([])
+  expect((await failure(openSidePane(outside.$, 'x-ab12'))).step).toBe('herdr terminal')
+  expect(outside.world.runs).toEqual([])
 })

@@ -11,7 +11,7 @@ import { registerSide, sideReady } from './side'
 import { registerSwitch, switchReady } from './switch'
 
 // ticket-panes: tk tickets you can click. A reply that mentions tickets gets a row of buttons; a
-// button opens a Claude agent for that ticket in a herdr side pane, or a read-only ticket pane
+// button opens a Claude agent for that ticket in a Herdr side pane, or a read-only ticket pane
 // where a side agent can't or shouldn't open.
 //
 // The shared rules each live in one module: tickets.ts (R1, which tokens are tickets),

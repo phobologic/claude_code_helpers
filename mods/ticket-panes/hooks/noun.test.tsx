@@ -2,7 +2,10 @@ import type { On, PaneOpenArgs, ProcessRunResult } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock, Plugin } from 'claude-code/testing'
 
+import { AGENT_LABEL } from './herdr'
 import type { SideRecord } from './herdr'
+import { HerdrWorld } from './herdr-world'
+import type { WorldInit } from './herdr-world'
 import { paneTicketRef } from './role'
 
 // noun.tsx through the engine. The plugin loads fresh for each test, so its lock and caches start
@@ -11,23 +14,37 @@ import { paneTicketRef } from './role'
 // `/tickets-available` calls `$.ticketPanes.available({})`, and `/close-pane <id>` closes a pane
 // with `$.ui.close`, which raises `ui.close` as the person's close does (origin `plugin` there). The
 // test's hooks stand in for the world beneath: the environment, the clock, the store, the ticket
-// files, herdr and the run lookup (faked by `process.run`), and the surface's panes and toasts.
-// They do not hook `ticketPanes.*`: the engine refuses that (`the $ build failed (registered
-// ticketPanes.open, but no loaded plugin provides $.ticketPanes)`), and such a hook never runs.
+// files, Herdr (hc and herdr-app, faked by herdr-world.ts) and the run lookup (faked by
+// `process.run`), and the surface's panes and toasts. They do not hook `ticketPanes.*`: the engine
+// refuses that (`the $ build failed (registered ticketPanes.open, but no loaded plugin provides
+// $.ticketPanes)`), and such a hook never runs.
 
 const DIR = '/repo/.tickets'
-const MAIN = 'w1:p1'
+// The main session runs in terminal t1, which the window shows in pane p1.
+const MAIN = 't1'
 const KEY = `side:${MAIN}`
-const MAIN_ENV = { HERDR_ENV: '1', HERDR_PANE_ID: MAIN, TICKETS_DIR: DIR }
-const SIDE_ENV = { TICKET_PANES_TICKET: 'x-ef56', HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p9', TICKETS_DIR: DIR }
-const UUID = '0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D'
+const MAIN_ENV = { HC_TERMINAL_ID: MAIN, TICKETS_DIR: DIR }
+const SIDE_ENV = { TICKET_PANES_TICKET: 'x-ef56', HC_TERMINAL_ID: 't9', TICKETS_DIR: DIR }
 const PANE_ID = 'ticket-panes'
 const PANE_PROPS = { title: 'x-ab12', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} } as const
 const SURFACES = ['terminal', 'desktop'] as const
 const NO_ROOM = 'the terminal is 80 columns, under the 110 a pane needs (faked)'
+// Long enough for every wait of a launch (the narrowing's width reads), short of a held lookup.
+const LAUNCH_MS = 1000
 
-const AB12: SideRecord = { ticketId: 'x-ab12', paneId: 'w1:p2', paneTerminalId: 'term-2', agentName: 'tp-x-ab12' }
-const CD34: SideRecord = { ticketId: 'x-cd34', paneId: 'w1:p2', paneTerminalId: 'term-2', agentName: 'tp-x-cd34' }
+const AB12: SideRecord = { ticketId: 'x-ab12', paneId: 'p2', paneTerminalId: 't2', agentName: 'tp-x-ab12' }
+const CD34: SideRecord = { ticketId: 'x-cd34', paneId: 'p2', paneTerminalId: 't2', agentName: 'tp-x-cd34' }
+
+// The window with only the main session in it.
+const MAIN_ONLY: WorldInit = { terminals: { t1: {} }, panes: { p1: 't1' } }
+
+// The window with the main session and, in pane p2, a side agent named `name` with `status`.
+function withSide(name: string, status: 'idle' | 'working'): WorldInit {
+  return {
+    terminals: { t1: {}, t2: { status, labels: { [AGENT_LABEL]: name } } },
+    panes: { p1: 't1', p2: 't2' },
+  }
+}
 
 function ticketText(id: string, title: string): string {
   return [
@@ -58,15 +75,9 @@ const FILES: Record<string, string> = {
   [`${DIR}/42.md`]: ticketText('42', 'Count the widgets'),
 }
 
-type FakeAgent = { name: string; status: string }
-type FakePane = { terminalId: string; agent?: FakeAgent }
 type World = {
   time: MockClock
-  panes: Map<string, FakePane>
-  // herdr commands answered otherwise, by `<group> <verb>`.
-  instead: Record<string, ProcessRunResult>
-  // How `agent start` fails, when it does.
-  startFailure?: { code: string; message: string }
+  herdr: HerdrWorld
   // While set, the run lookup answers only once the clock has moved this far.
   lookupHoldMs: number
   // How `$.ui.open` answers: placed, not placed, or refused.
@@ -76,78 +87,28 @@ type World = {
   // The ids of the panes the engine lists as open (`$.ui.panes()`): added by an open that is not
   // refused, dropped by a close that is not.
   openPanes: Set<string>
-  // Every command run, every path stat'd, each `$.ui.open` argument, each toast, each pane close
-  // that reached the surface (refused or not), and each `paneTicket` written.
-  runs: string[][]
+  // Every command run, each in short (herdr-world's steps, `lookup <id>` for the run lookup, and
+  // the argv joined for anything else), every path stat'd, each `$.ui.open` argument, each toast,
+  // each pane close that reached the surface (refused or not), and each `paneTicket` written.
+  runs: string[]
   stats: string[]
   opens: PaneOpenArgs[]
   toasts: string[]
   closes: string[]
   paneTickets: unknown[]
+  // What the plugins' store holds, as their writes leave it (the test's own `$` has no store).
+  stored: Map<string, unknown>
 }
 
 function written(exitCode: number, stdout: string, stderr = ''): ProcessRunResult {
   return { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false }
 }
 
-function answer(result: unknown): ProcessRunResult {
-  return written(0, JSON.stringify({ id: 'cli', result }))
-}
-
-function refusal(code: string, message = `${code} (faked)`): ProcessRunResult {
-  return written(1, '', JSON.stringify({ error: { code, message }, id: 'cli' }))
-}
-
-// herdr as the mod sees it: panes with their terminals, and the agents in them.
-function herdr(w: World, args: readonly string[]): ProcessRunResult {
-  const [group, verb, ...rest] = args
-  const label = `${group} ${verb}`
-  const instead = w.instead[label]
-  if (instead !== undefined) return instead
-  const info = (id: string, pane: FakePane) => ({ pane_id: id, terminal_id: pane.terminalId, agent_status: pane.agent?.status ?? 'unknown' })
-  const agentNamed = (name: string | undefined) => [...w.panes].find(([, pane]) => pane.agent !== undefined && pane.agent.name === name)
-  switch (label) {
-    case 'pane get': {
-      const pane = w.panes.get(rest[0] ?? '')
-      return pane ? answer({ pane: info(rest[0] ?? '', pane) }) : refusal('pane_not_found')
-    }
-    case 'pane split': {
-      const id = `w1:p${w.panes.size + 2}`
-      const pane = { terminalId: `term-${w.panes.size + 2}` }
-      w.panes.set(id, pane)
-      return answer({ pane: info(id, pane) })
-    }
-    case 'pane close':
-      return w.panes.delete(rest[0] ?? '') ? answer({ type: 'ok' }) : refusal('pane_not_found')
-    case 'agent list':
-      return answer({ agents: [...w.panes].flatMap(([id, pane]) => (pane.agent ? [{ ...info(id, pane), name: pane.agent.name }] : [])) })
-    case 'agent get': {
-      const found = agentNamed(rest[0])
-      return found ? answer({ agent: { ...info(found[0], found[1]), name: rest[0] } }) : refusal('agent_not_found')
-    }
-    case 'agent focus':
-      return agentNamed(rest[0]) ? answer({ type: 'ok' }) : refusal('agent_not_found')
-    case 'agent start': {
-      const [name = '', , , , paneId = ''] = rest
-      const pane = w.panes.get(paneId)
-      if (pane === undefined) return refusal('pane_not_found')
-      if (w.startFailure !== undefined) {
-        if (w.startFailure.code === 'agent_not_ready') pane.agent = { name, status: 'blocked' }
-        return refusal(w.startFailure.code, w.startFailure.message)
-      }
-      pane.agent = { name, status: 'idle' }
-      return answer({ agent: { ...info(paneId, pane), name } })
-    }
-    default:
-      return refusal('unknown_command')
-  }
-}
-
-// The world beneath the plugin, in an environment of `env`, with `store` in `$.store`.
-function world(on: On, env: Record<string, string>, store: Record<string, unknown> = {}): World {
+// The world beneath the plugin, in an environment of `env`, with `store` in `$.store` and Herdr as
+// `herdr` sets it up (the main session's window alone unless given).
+function world(on: On, env: Record<string, string>, store: Record<string, unknown> = {}, herdr: WorldInit = MAIN_ONLY): World {
   const w = {
-    panes: new Map<string, FakePane>(),
-    instead: {},
+    herdr: new HerdrWorld(herdr),
     lookupHoldMs: 0,
     openAnswer: 'placed',
     isCloseRefused: false,
@@ -158,7 +119,17 @@ function world(on: On, env: Record<string, string>, store: Record<string, unknow
     toasts: [],
     closes: [],
     paneTickets: [],
+    stored: new Map(Object.entries(store)),
   } as Omit<World, 'time'> as World
+  // Ahead of the mocked store, which answers the bare events, so these have a matcher.
+  on('store.set', {}, ($, e, next) => {
+    w.stored.set(e.key, e.value)
+    return next(e)
+  })
+  on('store.delete', {}, ($, e, next) => {
+    w.stored.delete(e.key)
+    return next(e)
+  })
   w.time = mock.clock(on, { now: 1_000_000 })
   mock.env(on, env)
   mock.store(on, store)
@@ -176,14 +147,21 @@ function world(on: On, env: Record<string, string>, store: Record<string, unknow
   })
   on('fs.exists', ($, e) => ({ value: FILES[e.path] !== undefined }))
   on('process.run', async ($, e) => {
-    w.runs.push([...e.argv])
+    const herdrAnswer = w.herdr.run(e.argv, e.init)
+    // The step is noted before the answer, so a call that rejects is seen too.
     const [command, ...args] = e.argv
-    if (command === 'herdr') return { value: herdr(w, args) }
-    if (command === '/usr/bin/uuidgen') return { value: written(0, `${UUID}\n`) }
+    const isHerdr = command === 'hc' || command === 'herdr-app' || command === '/usr/bin/uuidgen'
+    // The focus bookkeeping around a split is left out, as `steps()` leaves it out.
+    const step = isHerdr ? w.herdr.lastStep() : undefined
+    if (step !== undefined) w.runs.push(step)
+    const answered = await herdrAnswer
+    if (answered !== undefined) return { value: answered }
     if (command === 'run-tickets-status' && args[0] === '--find-ticket') {
+      w.runs.push(`lookup ${args[1]}`)
       if (w.lookupHoldMs > 0) await w.time.sleep(w.lookupHoldMs)
       return { value: written(1, '') } // in no running run
     }
+    w.runs.push(e.argv.join(' '))
     return { value: written(127, '', `${command}: command not found`) }
   })
   on('state.set', paneTicketRef, ($, e, next) => {
@@ -238,6 +216,14 @@ async function open($: Engine, id: unknown): Promise<void> {
   await $.command.run(command('open-ticket', JSON.stringify({ id })))
 }
 
+// A press in a main session in Herdr: a launch waits on the clock while it narrows the side pane,
+// so the clock moves on until the open is through.
+async function openInHerdr($: Engine, w: World, id: unknown): Promise<void> {
+  const opened = open($, id)
+  await w.time.advance(LAUNCH_MS)
+  await opened
+}
+
 // Closes the pane `id`; a close refused beneath rejects.
 async function close($: Engine, id: string = PANE_ID): Promise<void> {
   await $.command.run(command('close-pane', id))
@@ -253,25 +239,12 @@ async function texts(ui: Pane): Promise<string[]> {
   return (await ui.findAll({ type: 'Text' })).map(t => t.text)
 }
 
-// Each command run, in short: herdr's group and verb with the first argument, `uuidgen`, and
-// `lookup <id>` for the run lookup.
-function steps(w: World): string[] {
-  return w.runs.map(argv => {
-    if (argv[0] === '/usr/bin/uuidgen') return 'uuidgen'
-    if (argv[0] === 'run-tickets-status') return `lookup ${argv[2]}`
-    return argv.slice(1, 4).join(' ')
-  })
-}
-
 function lookups(w: World): string[] {
-  return steps(w).filter(step => step.startsWith('lookup '))
-}
-
-function herdrRuns(w: World): string[][] {
-  return w.runs.filter(argv => argv[0] === 'herdr')
+  return w.runs.filter(step => step.startsWith('lookup '))
 }
 
 const PANE_OPEN = (id: string) => ({ id: PANE_ID, title: id, focus: true, closeOnEscape: true })
+const LIST_AB12 = `hc ls --label ${AGENT_LABEL}=tp-x-ab12`
 
 // ---------- available ----------
 
@@ -281,64 +254,88 @@ test('AC: available({}) resolves true', WITH_CALLER, async ($, on) => {
   expect(await $.command.run(command('tickets-available', ''))).toMatchObject({ text: 'true' })
 })
 
-// ---------- a main session in herdr ----------
+// ---------- a main session in Herdr ----------
 
-test('AC: with no side pane, a main session in herdr launches the ticket, then looks up its run activity', WITH_CALLER, async ($, on) => {
+test('AC: with no side pane, a main session in Herdr launches the ticket, then looks up its run activity', WITH_CALLER, async ($, on) => {
   const w = world(on, MAIN_ENV)
-  await open($, 'x-ab12')
-  const s = steps(w)
-  expect(s.slice(0, 4)).toEqual(['agent list', 'uuidgen', 'pane split w1:p1', 'agent start tp-x-ab12'])
-  // The lookup comes once the side pane is placed, then readSide's looks.
-  expect(s.slice(4)).toEqual(['lookup x-ab12', 'pane get w1:p2', 'agent get tp-x-ab12'])
+  await openInHerdr($, w, 'x-ab12')
+  // The window shows this session's terminal, so it is in Herdr; no agent is named for the ticket.
+  expect(w.runs.slice(0, 6)).toEqual(['app ls', LIST_AB12, 'uuidgen', 'app ls', 'app pane.split p1 right', `hc label t2 ${AGENT_LABEL}=tp-x-ab12`])
+  // The lookup comes once the side pane is placed (its start read), then readSide's looks.
+  const at = w.runs.indexOf('lookup x-ab12')
+  expect(w.runs.slice(at - 2)).toEqual(['hc wait t2', 'hc get t2', 'lookup x-ab12', 'app ls', 'hc get t2'])
+  expect(lookups(w)).toEqual(['lookup x-ab12'])
+  expect(w.stored.get(KEY)).toEqual({ ...AB12 })
   expect(w.opens).toEqual([])
   expect(w.toasts).toEqual([])
 })
 
 test('AC: a click that focuses the side agent already on the ticket looks up its run activity', WITH_CALLER, async ($, on) => {
-  const w = world(on, MAIN_ENV, { [KEY]: AB12 })
-  w.panes.set('w1:p2', { terminalId: 'term-2', agent: { name: 'tp-x-ab12', status: 'working' } })
-  await open($, 'x-ab12')
-  expect(steps(w)).toContain('agent focus tp-x-ab12')
-  expect(steps(w).indexOf('lookup x-ab12')).toBeGreaterThan(steps(w).indexOf('agent focus tp-x-ab12'))
+  const w = world(on, MAIN_ENV, { [KEY]: AB12 }, withSide('tp-x-ab12', 'working'))
+  await openInHerdr($, w, 'x-ab12')
+  expect(w.runs).toContain('app agent.focus t2')
+  expect(w.runs.indexOf('lookup x-ab12')).toBeGreaterThan(w.runs.indexOf('app agent.focus t2'))
+  expect(w.runs.filter(step => step.startsWith('app pane.split'))).toEqual([])
   expect(w.opens).toEqual([])
   expect(w.toasts).toEqual([])
 })
 
-test('a side agent that started on a question still gets its run activity looked up, and says it waits', WITH_CALLER, async ($, on) => {
-  const w = world(on, MAIN_ENV)
-  w.startFailure = { code: 'agent_not_ready', message: 'the agent is waiting on a question (faked)' }
-  await open($, 'x-ab12')
+test('D15: a side agent that started on a question still gets its run activity looked up, and says it waits', WITH_CALLER, async ($, on) => {
+  const w = world(on, MAIN_ENV, {}, { ...MAIN_ONLY, starts: ['blocked'] })
+  await openInHerdr($, w, 'x-ab12')
   expect(lookups(w)).toEqual(['lookup x-ab12'])
   expect(w.toasts).toEqual(['x-ab12 needs an answer in the side pane'])
   expect(w.opens).toEqual([])
 })
 
-test('AC: a click that focuses an agent for the ticket outside our record looks up no run activity', WITH_CALLER, async ($, on) => {
-  const w = world(on, MAIN_ENV)
-  w.panes.set('w1:p7', { terminalId: 'term-7', agent: { name: 'tp-x-ab12', status: 'idle' } })
-  await open($, 'x-ab12')
-  expect(steps(w)).toEqual(['agent list', 'agent focus tp-x-ab12'])
+test('AC: a click that focuses an agent for the ticket outside our record looks up no run activity (E11)', WITH_CALLER, async ($, on) => {
+  const w = world(on, MAIN_ENV, {}, {
+    terminals: { t1: {}, t7: { status: 'idle', labels: { [AGENT_LABEL]: 'tp-x-ab12' } } },
+    panes: { p1: 't1', p7: 't7' },
+  })
+  await openInHerdr($, w, 'x-ab12')
+  // The last `app ls` finds the pane the focused agent is in.
+  expect(w.runs).toEqual(['app ls', LIST_AB12, 'app agent.focus t7', 'app ls'])
   expect(w.opens).toEqual([])
   expect(w.toasts).toEqual([])
 })
 
-test('AC: a click the switch declines looks up no run activity and shows only the decline', WITH_CALLER, async ($, on) => {
-  const w = world(on, MAIN_ENV, { [KEY]: CD34 })
-  w.panes.set('w1:p2', { terminalId: 'term-2', agent: { name: 'tp-x-cd34', status: 'working' } })
-  await open($, 'x-ab12')
+test('AC: a click the switch declines looks up no run activity and shows only the decline (D3)', WITH_CALLER, async ($, on) => {
+  const w = world(on, MAIN_ENV, { [KEY]: CD34 }, withSide('tp-x-cd34', 'working'))
+  await openInHerdr($, w, 'x-ab12')
   expect(lookups(w)).toEqual([])
-  expect(steps(w).filter(step => /^(pane split|pane close|agent start)/.test(step))).toEqual([])
+  expect(w.runs.filter(step => /^(app pane\.split|app pane\.close|hc label|hc keys)/.test(step))).toEqual([])
   expect(w.toasts).toEqual(['x-cd34 is still working; click again to switch anyway'])
   expect(w.opens).toEqual([])
+  expect(w.herdr.panes.get('p2')).toBe('t2')
 })
+
+// D9: herdr-core runs the session's terminal, but no herdr-app window shows it (the window is
+// closed, or the terminal is only attached), so there is no pane to split from.
+for (const [label, herdr] of [
+  ['its terminal in no pane', { terminals: { t1: {}, t5: {} }, panes: { p5: 't5' } }],
+  ['no window open', { terminals: { t1: {} }, panes: {} }],
+  ['herdr-app ls failing', { ...MAIN_ONLY, fails: { 'app ls': { message: 'no window (faked)' } } }],
+  ['herdr-app ls never answering', { ...MAIN_ONLY, fails: { 'app ls': 'rejects' } }],
+] as const) {
+  test(`D9: a main session with HC_TERMINAL_ID but ${label} opens the read-only pane quietly`, WITH_CALLER, async ($, on) => {
+    const w = world(on, MAIN_ENV, {}, herdr)
+    await openInHerdr($, w, 'x-ab12')
+    expect(w.runs).toEqual(['app ls'])
+    expect(w.opens).toStrictEqual([PANE_OPEN('x-ab12')])
+    expect(w.toasts).toEqual([])
+    expect(w.paneTickets).toEqual(['x-ab12'])
+    expect(w.stored.get(KEY)).toBeUndefined()
+  })
+}
 
 // ---------- the lock ----------
 
-test('AC: a click while an open runs, its run lookup included, toasts still opening at once and calls nothing', WITH_CALLER, async ($, on) => {
+test('AC: a click while an open runs, its run lookup included, toasts still opening at once and calls nothing (E10)', WITH_CALLER, async ($, on) => {
   const w = world(on, MAIN_ENV)
   w.lookupHoldMs = 5000
   const first = open($, 'x-ab12')
-  await w.time.settle()
+  await w.time.advance(LAUNCH_MS)
   // The first open is in syncActivity, held at its run lookup.
   expect(lookups(w)).toEqual(['lookup x-ab12'])
   const runs = w.runs.length
@@ -354,18 +351,17 @@ test('AC: a click while an open runs, its run lookup included, toasts still open
   // focuses its agent.
   expect(w.toasts).toEqual(['still opening x-ab12'])
   w.lookupHoldMs = 0
-  await open($, 'x-ab12')
-  expect(steps(w)).toContain('agent focus tp-x-ab12')
+  await openInHerdr($, w, 'x-ab12')
+  expect(w.runs).toContain('app agent.focus t2')
   expect(lookups(w)).toEqual(['lookup x-ab12', 'lookup x-ab12'])
   expect(w.toasts).toEqual(['still opening x-ab12'])
 })
 
 test('a click while an open runs keeps the messages that open has collected', WITH_CALLER, async ($, on) => {
-  const w = world(on, MAIN_ENV)
-  w.startFailure = { code: 'agent_not_ready', message: 'the agent is waiting on a question (faked)' }
+  const w = world(on, MAIN_ENV, {}, { ...MAIN_ONLY, starts: ['blocked'] })
   w.lookupHoldMs = 5000
   const first = open($, 'x-ab12')
-  await w.time.settle()
+  await w.time.advance(LAUNCH_MS)
   expect(lookups(w)).toEqual(['lookup x-ab12'])
   await open($, 'x-cd34')
   expect(w.toasts).toEqual(['still opening x-ab12'])
@@ -447,11 +443,11 @@ test('D12: a side session opens its own ticket in the read-only pane too', WITH_
 })
 
 for (const [label, env] of [
-  ['with no herdr variables', { TICKETS_DIR: DIR }],
-  ['with a herdr pane but HERDR_ENV unset', { HERDR_PANE_ID: MAIN, TICKETS_DIR: DIR }],
-  ['with HERDR_ENV but no pane', { HERDR_ENV: '1', TICKETS_DIR: DIR }],
+  ['with no Herdr variable', { TICKETS_DIR: DIR }],
+  ['with HC_TERMINAL_ID empty', { HC_TERMINAL_ID: '', TICKETS_DIR: DIR }],
+  ['with only the old herdr TUI variables', { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1', TICKETS_DIR: DIR }],
 ] as const) {
-  test(`AC: a session not in herdr (${label}) opens the read-only pane and runs no command`, WITH_CALLER, async ($, on) => {
+  test(`AC: a session not in Herdr (${label}) opens the read-only pane and runs no command (D9)`, WITH_CALLER, async ($, on) => {
     const w = world(on, env)
     await open($, 'x-ab12')
     expect(w.opens).toStrictEqual([PANE_OPEN('x-ab12')])
@@ -539,22 +535,31 @@ test('a close of another pane leaves the ticket pane alone', WITH_CALLER, async 
 // ---------- failures ----------
 
 test('AC: a side pane that fails toasts what failed and opens the read-only pane (D13)', WITH_CALLER, async ($, on) => {
-  const w = world(on, MAIN_ENV)
-  w.instead['pane split'] = refusal('server_error', 'herdr could not split (faked)')
-  await open($, 'x-ab12')
-  expect(w.toasts).toEqual(['no side pane for x-ab12: pane split: herdr could not split (faked)'])
+  const w = world(on, MAIN_ENV, {}, { ...MAIN_ONLY, fails: { 'app pane.split': { message: 'herdr-app could not split (faked)' } } })
+  await openInHerdr($, w, 'x-ab12')
+  expect(w.toasts).toEqual(['no side pane for x-ab12: pane split: herdr-app could not split (faked)'])
   expect(w.opens).toStrictEqual([PANE_OPEN('x-ab12')])
   expect(lookups(w)).toEqual([])
+  expect(w.stored.get(KEY)).toBeUndefined()
   expect(await texts(await mountPane($))).toContain('Widen the widget')
 })
 
+test('D13: a side pane whose Claude ends at once is closed, and the toast says it exited', WITH_CALLER, async ($, on) => {
+  const w = world(on, MAIN_ENV, {}, { ...MAIN_ONLY, starts: ['exits'] })
+  await openInHerdr($, w, 'x-ab12')
+  expect(w.toasts).toEqual(['no side pane for x-ab12: agent start: claude exited (status 1)'])
+  expect(w.opens).toStrictEqual([PANE_OPEN('x-ab12')])
+  expect(lookups(w)).toEqual([])
+  expect([...w.herdr.panes.keys()]).toEqual(['p1'])
+  expect(w.stored.get(KEY)).toBeUndefined()
+})
+
 test('a side pane failure and a pane with no room show as one toast, joined in order', WITH_CALLER, async ($, on) => {
-  const w = world(on, MAIN_ENV)
-  w.instead['agent list'] = refusal('server_error', 'herdr is not answering (faked)')
+  const w = world(on, MAIN_ENV, {}, { ...MAIN_ONLY, fails: { 'hc ls': { kind: 'server', message: 'hc is not answering (faked)' } } })
   w.openAnswer = 'unplaced'
-  await open($, 'x-ab12')
-  expect(w.toasts).toEqual(['no side pane for x-ab12: agent list: herdr is not answering (faked); x-ab12: no room to show the ticket pane'])
-  expect(steps(w)).toEqual(['agent list'])
+  await openInHerdr($, w, 'x-ab12')
+  expect(w.toasts).toEqual(['no side pane for x-ab12: agent list: hc is not answering (faked); x-ab12: no room to show the ticket pane'])
+  expect(w.runs).toEqual(['app ls', LIST_AB12])
 })
 
 test('a failure that is no SidePaneError is named by its first line, and the read-only pane opens', WITH_CALLER, async ($, on) => {
@@ -564,7 +569,8 @@ test('a failure that is no SidePaneError is named by its first line, and the rea
   await open($, 'x-ab12')
   expect(w.toasts).toHaveLength(1)
   expect(w.toasts[0]).toMatch(/^no side pane for x-ab12: .*the store is locked \(faked\)$/)
-  expect(w.runs).toEqual([])
+  // Only the look that found the session in the window ran; the store failed before any other.
+  expect(w.runs).toEqual(['app ls'])
   expect(w.opens).toStrictEqual([PANE_OPEN('x-ab12')])
 })
 

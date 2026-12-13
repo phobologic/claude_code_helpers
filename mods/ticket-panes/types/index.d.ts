@@ -5,18 +5,18 @@
 // `$.ticketPanes`: another plugin calls it as `$.ticketPanes.open({ id })`. Each method takes one
 // object argument; its body is the mod's hook on `ticketPanes.<method>`.
 export type TicketPanes = {
-  // Opens ticket `id`: a herdr side pane with a Claude agent for it, or the read-only ticket pane.
+  // Opens ticket `id`: a Herdr side pane with a Claude agent for it, or the read-only ticket pane.
   open(arg: { id: string }): Promise<void>
   // Resolves true while the mod is loaded, so a caller can probe for it in a try/catch.
   available(arg: {}): Promise<true>
 }
 
-// What this session is (R4): a ticket's side session, or a main one; `herdrPaneId` is set
-// only in herdr, as the session's own pane.
+// What this session is (R4): a ticket's side session, or a main one; `hcTerminalId` is set
+// only in a Herdr terminal (herdr-core), as the session's own terminal address.
 export type TicketPanesRole = {
   kind: 'main' | 'side'
   sideTicket?: string
-  herdrPaneId?: string
+  hcTerminalId?: string
 }
 
 // How the side session's band shows its ticket.

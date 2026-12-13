@@ -8,8 +8,8 @@ import { recordSession, recordedSession } from './sessions'
 import type { RecordedSession } from './sessions'
 import { isTicket, ticketFile, ticketsDir } from './tickets'
 
-const SIDE: Role = { kind: 'side', sideTicket: 'x-ab12', herdrPaneId: 'w1:p1' }
-const SIDE_ENV = { TICKET_PANES_TICKET: 'x-ab12', HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1' }
+const SIDE: Role = { kind: 'side', sideTicket: 'x-ab12', hcTerminalId: 't1' }
+const SIDE_ENV = { TICKET_PANES_TICKET: 'x-ab12', HC_TERMINAL_ID: 't1' }
 // What the engine says when a hook writes `$.state` while a `ui.render` hook draws.
 const DRAW_DENIAL =
   'ticket-panes: state.set: denied: it was made while ui.render is being dispatched, and drawing is pure (a render hook reads state and returns a tree; write from a handler such as onPress, or from another event) (host check)'
@@ -50,10 +50,10 @@ test('a new side session in herdr stores its role at start and runs the ready st
   expect(seen.logs).toHaveLength(1)
 })
 
-test('a main session stores main, with its pane only when in herdr', async ($, on) => {
-  const seen = engine(on, { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1' })
+test('a main session stores main, with its terminal only when in herdr', async ($, on) => {
+  const seen = engine(on, { HC_TERMINAL_ID: 't1' })
   await $.session.start(START)
-  expect(seen.stored).toEqual([{ kind: 'main', herdrPaneId: 'w1:p1' }])
+  expect(seen.stored).toEqual([{ kind: 'main', hcTerminalId: 't1' }])
 })
 
 test('a session with none of the variables stores plain main', async ($, on) => {
@@ -70,7 +70,7 @@ test('a role already stored is not written again', async ($, on) => {
 })
 
 test('a stored role from another ticket is replaced by the one the environment gives', async ($, on) => {
-  const seen = engine(on, SIDE_ENV, { kind: 'side', sideTicket: 'x-cd34', herdrPaneId: 'w1:p1' })
+  const seen = engine(on, SIDE_ENV, { kind: 'side', sideTicket: 'x-cd34', hcTerminalId: 't1' })
   await $.session.start(START)
   expect(seen.stored).toEqual([SIDE])
 })
@@ -175,16 +175,29 @@ function fake(world: World = {}) {
 
 // ---------- R4 and R5: role.ts ----------
 
-test('R4: the side ticket comes from TICKET_PANES_TICKET, the pane only when HERDR_ENV is 1', () => {
-  expect(roleFrom('x-ab12', '1', 'w1:p1')).toStrictEqual(SIDE)
-  expect(roleFrom('x-ab12', undefined, undefined)).toStrictEqual({ kind: 'side', sideTicket: 'x-ab12' })
-  expect(roleFrom(undefined, '1', 'w1:p1')).toStrictEqual({ kind: 'main', herdrPaneId: 'w1:p1' })
-  expect(roleFrom(undefined, undefined, undefined)).toStrictEqual({ kind: 'main' })
-  // Not in herdr: HERDR_ENV other than 1, or no pane id.
-  expect(roleFrom(undefined, 'true', 'w1:p1')).toStrictEqual({ kind: 'main' })
-  expect(roleFrom('x-ab12', '1', '')).toStrictEqual({ kind: 'side', sideTicket: 'x-ab12' })
-  // An empty ticket counts as unset, as tk treats its own variables.
-  expect(roleFrom('', '1', 'w1:p1')).toStrictEqual({ kind: 'main', herdrPaneId: 'w1:p1' })
+test('R4: the side ticket comes from TICKET_PANES_TICKET, the terminal from HC_TERMINAL_ID when it is set', () => {
+  expect(roleFrom('x-ab12', 't1')).toStrictEqual(SIDE)
+  expect(roleFrom('x-ab12', undefined)).toStrictEqual({ kind: 'side', sideTicket: 'x-ab12' })
+  expect(roleFrom(undefined, 't1')).toStrictEqual({ kind: 'main', hcTerminalId: 't1' })
+  expect(roleFrom(undefined, undefined)).toStrictEqual({ kind: 'main' })
+  // Not in herdr: HC_TERMINAL_ID empty counts as unset, as tk treats its own variables.
+  expect(roleFrom('x-ab12', '')).toStrictEqual({ kind: 'side', sideTicket: 'x-ab12' })
+  expect(roleFrom(undefined, '')).toStrictEqual({ kind: 'main' })
+  // An empty ticket counts as unset too.
+  expect(roleFrom('', 't1')).toStrictEqual({ kind: 'main', hcTerminalId: 't1' })
+  expect(roleFrom('', '')).toStrictEqual({ kind: 'main' })
+})
+
+test('R4: resolveRole reads the terminal from HC_TERMINAL_ID, and only from it', async () => {
+  expect(await resolveRole(fake({ env: { HC_TERMINAL_ID: 't7' } }).$)).toStrictEqual({ kind: 'main', hcTerminalId: 't7' })
+  expect(await resolveRole(fake({ env: { HC_TERMINAL_ID: '' } }).$)).toStrictEqual({ kind: 'main' })
+  expect(await resolveRole(fake({ env: {} }).$)).toStrictEqual({ kind: 'main' })
+  // The old pair of variables names no terminal any more.
+  expect(await resolveRole(fake({ env: { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1' } }).$)).toStrictEqual({ kind: 'main' })
+  expect(await resolveRole(fake({ env: { TICKET_PANES_TICKET: 'x-ab12', HC_TERMINAL_ID: '' } }).$)).toStrictEqual({
+    kind: 'side',
+    sideTicket: 'x-ab12',
+  })
 })
 
 test('resolveRole stores the role only when it differs from the stored one', async () => {
@@ -196,10 +209,10 @@ test('resolveRole stores the role only when it differs from the stored one', asy
   expect(same.seen.sets).toEqual([])
   // Each field is compared: a stored role that differs in any one of them is replaced.
   for (const old of [
-    { kind: 'side', sideTicket: 'x-cd34', herdrPaneId: 'w1:p1' },
-    { kind: 'side', sideTicket: 'x-ab12', herdrPaneId: 'w2:p1' },
-    { kind: 'main', sideTicket: 'x-ab12', herdrPaneId: 'w1:p1' },
-    { kind: 'main', herdrPaneId: 'w1:p1' },
+    { kind: 'side', sideTicket: 'x-cd34', hcTerminalId: 't1' },
+    { kind: 'side', sideTicket: 'x-ab12', hcTerminalId: 't2' },
+    { kind: 'main', sideTicket: 'x-ab12', hcTerminalId: 't1' },
+    { kind: 'main', hcTerminalId: 't1' },
   ] as Role[]) {
     const changed = fake({ env: SIDE_ENV, stored: old })
     await resolveRole(changed.$)
@@ -229,7 +242,7 @@ test('resolveRole answers the role when $.state refuses the write, as it does in
 // may run in: any `claude` a hook or tool starts from the pane inherits the pane's variables.
 const LAUNCHED = { ...SIDE_ENV, TICKET_PANES_CWD: '/repo' }
 const TEMP = '/private/var/folders/xy/T'
-const MAIN_IN_HERDR: Role = { kind: 'main', herdrPaneId: 'w1:p1' }
+const MAIN_IN_HERDR: Role = { kind: 'main', hcTerminalId: 't1' }
 
 test('R4: the pane is its own Claude unless it draws nowhere, or the launcher named a folder and the root is known to be another', () => {
   expect(isPaneClaude('/repo', '/repo', 1)).toBe(true)
@@ -280,7 +293,7 @@ test('R4: a side agent whose root moved stays side after a reload, by the side r
   // Nothing stored, as in any new process the pane's Claude starts: main.
   expect(await resolveRole(fake({ env: LAUNCHED, root: '/elsewhere' }).$)).toStrictEqual(MAIN_IN_HERDR)
   // A stored side role for another ticket does not stay.
-  const other = fake({ env: LAUNCHED, root: '/elsewhere', stored: { kind: 'side', sideTicket: 'x-cd34', herdrPaneId: 'w1:p1' } })
+  const other = fake({ env: LAUNCHED, root: '/elsewhere', stored: { kind: 'side', sideTicket: 'x-cd34', hcTerminalId: 't1' } })
   expect(await resolveRole(other.$)).toStrictEqual(MAIN_IN_HERDR)
   expect(other.seen.sets).toEqual([MAIN_IN_HERDR])
   // Only a side role stays: a stored main one naming the ticket is replaced.
@@ -322,7 +335,7 @@ test('calls made while the role resolves wait for that one resolution', async ()
   const both = fake({ env: SIDE_ENV })
   expect(await Promise.all([role(both.$), role(both.$)])).toStrictEqual([SIDE, SIDE])
   // Each of the role's variables read once; the band's ready step then reads TICKETS_DIR (R1).
-  expect(both.seen.env.filter(name => name !== 'TICKETS_DIR')).toEqual(['TICKET_PANES_TICKET', 'HERDR_ENV', 'HERDR_PANE_ID', 'TICKET_PANES_CWD'])
+  expect(both.seen.env.filter(name => name !== 'TICKETS_DIR')).toEqual(['TICKET_PANES_TICKET', 'HC_TERMINAL_ID', 'TICKET_PANES_CWD'])
   expect(both.seen.logs).toHaveLength(1)
 })
 

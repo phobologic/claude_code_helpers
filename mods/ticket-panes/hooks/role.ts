@@ -27,11 +27,12 @@ let known: Role | undefined
 let resolving: Promise<Role | undefined> | undefined
 
 // R4, from the variables the session was started with. An empty value counts as unset, as tk
-// treats its own; `herdrPaneId` is set only in herdr (`HERDR_ENV` is `1` and a pane id is set).
-// `ticket` is TICKET_PANES_TICKET once `isPaneClaude` has said the session is the pane's own.
-export function roleFrom(ticket: string | undefined, herdrEnv: string | undefined, herdrPaneId: string | undefined): Role {
+// treats its own; `hcTerminalId` is set only in a Herdr terminal (HC_TERMINAL_ID, the address
+// herdr-core gives each of its terminals). `ticket` is TICKET_PANES_TICKET once `isPaneClaude` has
+// said the session is the pane's own.
+export function roleFrom(ticket: string | undefined, hcTerminalId: string | undefined): Role {
   const found: Role = ticket ? { kind: 'side', sideTicket: ticket } : { kind: 'main' }
-  if (herdrEnv === '1' && herdrPaneId) found.herdrPaneId = herdrPaneId
+  if (hcTerminalId) found.hcTerminalId = hcTerminalId
   return found
 }
 
@@ -53,7 +54,7 @@ export function isPaneClaude(launchFolder: string | undefined, root: string | un
 }
 
 function sameRole(a: Role, b: Role | undefined): boolean {
-  return b !== undefined && a.kind === b.kind && a.sideTicket === b.sideTicket && a.herdrPaneId === b.herdrPaneId
+  return b !== undefined && a.kind === b.kind && a.sideTicket === b.sideTicket && a.hcTerminalId === b.hcTerminalId
 }
 
 // The session's root, or undefined when it cannot be read here.
@@ -83,12 +84,11 @@ type EnvReading = { role: Role; ticket: string | undefined; draws: boolean }
 async function envRole($: EngineInterface): Promise<EnvReading | undefined> {
   try {
     const ticket = await $.env.get('TICKET_PANES_TICKET')
-    const herdrEnv = await $.env.get('HERDR_ENV')
-    const herdrPaneId = await $.env.get('HERDR_PANE_ID')
+    const hcTerminalId = await $.env.get('HC_TERMINAL_ID')
     const launchFolder = await $.env.get('TICKET_PANES_CWD')
     const surfaces = await surfacesOf($)
     const isOwn = isPaneClaude(launchFolder, await rootOf($), surfaces)
-    return { role: roleFrom(isOwn ? ticket : undefined, herdrEnv, herdrPaneId), ticket, draws: surfaces !== 0 }
+    return { role: roleFrom(isOwn ? ticket : undefined, hcTerminalId), ticket, draws: surfaces !== 0 }
   } catch {
     return undefined
   }

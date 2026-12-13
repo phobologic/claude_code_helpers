@@ -115,12 +115,13 @@ async function changeNote($: EngineInterface, id: string): Promise<string | unde
   return `Ticket ${id} changed; its current text:\n\n${ticket.text}`
 }
 
-// The side pane's own Claude is leaving (R4): its panes close. A main session, a child `claude`
-// (R4 calls neither the side session) or a session outside herdr closes nothing.
+// The side pane's own Claude is leaving (R4): its activity pane closes (its own pane closes with
+// the process). A main session, a child `claude`
+// (R4 calls neither the side session) or a session outside Herdr closes nothing.
 async function closeOnExit($: EngineInterface): Promise<void> {
   const known = await role($)
-  if (known.kind !== 'side' || !known.sideTicket || known.herdrPaneId === undefined) return
-  await closeOwnPanes($, known.herdrPaneId)
+  if (known.kind !== 'side' || !known.sideTicket || known.hcTerminalId === undefined) return
+  await closeOwnPanes($, known.hcTerminalId)
 }
 
 // This module's hooks, registered by register.tsx.
@@ -167,8 +168,8 @@ export function registerSide(on: On): void {
   // `/clear` and `/resume` start another conversation in this process: it knows the ticket as the
   // last compose embedded it (until compose runs for it), and it is the one to record next; the
   // pane stays. When the person leaves (`prompt_input_exit`: `/exit`, ctrl+c, ctrl+d), the side
-  // session closes its herdr pane, and the activity pane below it, once the engine's end step has
-  // run: that close ends this process.
+  // session closes the activity pane below it once the engine's end step has run; its own pane
+  // closes when this process ends.
   on('session.end', {}, async ($, e, next) => {
     if (e.reason === 'clear' || e.reason === 'resume') {
       baseline = composedMtime

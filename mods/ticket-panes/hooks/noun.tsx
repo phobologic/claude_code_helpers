@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, On, UiOpenResult } from 'claude-code'
 
 import { syncActivity } from './activity'
+import { isShown } from './herdr'
 import { beginNotices, flushNotices, notify } from './notify'
 import { role } from './role'
 import type { Role } from './role'
@@ -16,11 +17,12 @@ import { TicketView, readTicket } from './view'
 // - One open runs at a time (E10): a call while one runs toasts `still opening <id>` and does
 //   nothing else.
 // - The id must be a ticket (R1, E17), or the call toasts `not a ticket: <id>`.
-// - A main session in herdr (R4) opens the ticket's side pane (route.ts) and, once that shows the
+// - A main session in Herdr (R4) opens the ticket's side pane (route.ts) and, once that shows the
 //   ticket, its run activity (activity.ts). When the side pane fails, the toast names what failed
 //   and the read-only pane opens instead (D13).
-// - A side session (D12) or a session not in herdr (D9) opens the read-only pane: the ticket drawn
-//   from its file with everything shown, no agent, closed with Esc.
+// - A side session (D12) or a session not in Herdr (D9) opens the read-only pane: the ticket drawn
+//   from its file with everything shown, no agent, closed with Esc. A session in a Herdr terminal
+//   that no open herdr-app window shows counts as not in Herdr.
 // Every message of one open shows as one toast when it ends (notify.ts).
 
 // The read-only pane's one id (E17).
@@ -96,7 +98,8 @@ async function openTicket($: EngineInterface, id: unknown): Promise<void> {
     return
   }
   const known = await role($)
-  if (known.kind === 'main' && known.herdrPaneId !== undefined && (await openSide($, id))) return
+  const inHerdr = known.kind === 'main' && known.hcTerminalId !== undefined && (await isShown($, known.hcTerminalId))
+  if (inHerdr && (await openSide($, id))) return
   await openPane($, id)
 }
 

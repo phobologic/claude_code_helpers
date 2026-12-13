@@ -31,9 +31,9 @@ function isConfirmed(side: Side, id: string, now: number): boolean {
   return elapsed >= 0 && elapsed < CONFIRM_MS
 }
 
-// Closes the recorded activity pane while it is ours, by herdr.ts's look (E9): a pane not ours is
-// never closed. A look herdr does not answer throws its SidePaneError (`pane get`) before anything
-// is closed or the record changed, so the click goes the way of any other herdr failure (D13). A
+// Closes the recorded activity pane while it is ours, by herdr.ts's window look (E9): a pane not ours is
+// never closed. A look Herdr does not answer throws its SidePaneError (`herdr-app ls`) before anything
+// is closed or the record changed, so the click goes the way of any other Herdr failure (D13). A
 // close that fails is passed over: the switch goes on.
 async function closeActivity($: EngineInterface, side: Side): Promise<void> {
   const { activityPaneId, activityTerminalId } = side
@@ -47,7 +47,7 @@ async function closeActivity($: EngineInterface, side: Side): Promise<void> {
 async function switchTo($: EngineInterface, side: Side, id: string): Promise<SwitchResult> {
   declined = undefined
   await closeActivity($, side)
-  await exitAgent($, side.agentName, side.paneId)
+  await exitAgent($, side.paneTerminalId, side.paneId)
   await updateSide($, () => undefined)
   return { kind: 'opened', ...(await launch($, id)) }
 }
@@ -57,7 +57,7 @@ async function switchTo($: EngineInterface, side: Side, id: string): Promise<Swi
 // one, or one whose status could not be read, is switched from only on the second click the toast
 // asks for; otherwise nothing is closed or opened, and the click is remembered for 15 seconds.
 export async function decideSwitch($: EngineInterface, side: Side, id: string): Promise<SwitchResult> {
-  if (isIdle(await agentStatus($, side.agentName))) return switchTo($, side, id)
+  if (isIdle(await agentStatus($, side.paneTerminalId))) return switchTo($, side, id)
   const now = await $.clock.now()
   if (isConfirmed(side, id, now)) return switchTo($, side, id)
   declined = { ticket: id, from: side.ticketId, at: now }
