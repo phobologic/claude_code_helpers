@@ -13,6 +13,12 @@ in the private dotfiles repo.
 - **Run the full test suite after editing tests**, not just the file you changed. Cross-test
   contamination (shared state, fixture ordering, monkey-patching) only shows up at the suite level.
 
+## CI and Deploy Watchers
+
+- **Give `gh run list --commit` the full SHA** (`git rev-parse HEAD`). A short
+  SHA matches nothing and returns an empty list with no error, so a watcher
+  polling it never finishes.
+
 ## Issue Tracking (Tickets)
 
 Repos with a `.tickets/` directory track work in tk; read `~/.claude/tk.md`
