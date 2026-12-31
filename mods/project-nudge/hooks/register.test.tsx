@@ -27,6 +27,8 @@ type World = {
   writes: string[]
   /** The session's environment variables. */
   env: Record<string, string>
+  /** The checkout's own git dir; a linked worktree's differs from the common one. */
+  gitDir: string
   /** While true, each run of the script waits until the test calls finishOne. */
   slow: boolean
   /** Runs of the script that have finished. */
@@ -57,6 +59,7 @@ function engine(on: On, files: Record<string, string>): World {
     fills: [],
     writes: [],
     env: { HOME },
+    gitDir: `${ROOT}/.git`,
     slow: false,
     finished: 0,
     held: [],
@@ -105,6 +108,7 @@ function engine(on: On, files: Record<string, string>): World {
     const cwd = e.init?.cwd
     if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel') return ok(`${ROOT}\n`)
     if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === 'HEAD') return ok('c0ffee\n')
+    if (cmd === 'git' && args.includes('--git-common-dir')) return ok(`${w.gitDir}\n${ROOT}/.git\n`)
     if (cmd === 'git' && args[0] === 'hash-object') {
       return ok(`${args.slice(2).map(p => hash(w.files.get(`${cwd}/${p}`))).join('\n')}\n`)
     }
@@ -370,14 +374,20 @@ test("a subagent's turn does not run the script; a main-loop turn does", async (
   expect(w.runs.length).toBe(2)
 })
 
-for (const [answer, files] of [
+const QUIET: [string, (w: World) => void][] = [
+  ['a side session another tool opened', w => (w.env.CLAUDE_SIDE_SESSION = 'ticket-panes')],
+  ['a linked worktree', w => (w.gitDir = '/main/.git/worktrees/repo')],
+]
+const ANSWERS: [string, Record<string, string>][] = [
   ['not asked yet', NUDGE_FILES],
   ['allowed', { ...NUDGE_FILES, [LIST]: allowed(NUDGE_FILES) }],
-] as const) {
-  test(`a side session another tool opened, in a repo ${answer}, shows no band, gets no context and runs nothing`, async ($, on) => {
+]
+
+for (const [where, arrange, answer, files] of QUIET.flatMap(([w, a]) => ANSWERS.map(([n, f]) => [w, a, n, f] as const))) {
+  test(`${where}, in a repo ${answer}, shows no band, gets no context and runs nothing`, async ($, on) => {
     const w = engine(on, files)
     w.stdout = NUDGE_OUT
-    w.env.CLAUDE_SIDE_SESSION = 'ticket-panes'
+    arrange(w)
     await $.session.start(START)
     const result = await $.classic.SessionStart({ source: 'startup' })
     await $.turn.complete(MAIN_TURN)

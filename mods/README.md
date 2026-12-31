@@ -279,7 +279,10 @@ a session loads it from a folder you own.
   `~/.claude/project-nudge.json`; when the files changed after the band appeared,
   Allow saves nothing and the band asks again. Any later change to a pinned file
   stops the script and brings back a "nudge changed" band. Answers are per checkout
-  path, so a linked worktree asks for itself.
+  path.
+- A linked git worktree gets nothing: no question, band or `context`, whatever the
+  main checkout's answer. It is made for one piece of work, not the repo's next
+  step. A submodule counts as its own checkout and still asks.
 - Pinned files must be regular files inside the repo: a symbolic link is refused,
   because git hashes a link's target path rather than what it points at.
 - The pin covers only what `trust` lists. To narrow what an unlisted file can do,

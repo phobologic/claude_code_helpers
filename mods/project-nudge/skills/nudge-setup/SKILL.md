@@ -5,7 +5,7 @@ description: Set up or revise a repo's .claude/nudge/run script for the project-
 
 # Nudge setup
 
-The **project-nudge** mod runs `<repo root>/.claude/nudge/run` at session start and after each main-loop turn, in repos the user has allowed (answers kept in `~/.claude/project-nudge.json`), and shows the result in a band above the prompt. This skill helps a repo write a good `run`. The mod knows nothing about any project; every rule about *what* is worth a nudge lives in the repo.
+The **project-nudge** mod runs `<repo root>/.claude/nudge/run` at session start and after each main-loop turn, in repos the user has allowed (answers kept in `~/.claude/project-nudge.json`), and shows the result in a band above the prompt. It stays off in linked git worktrees, so test the band from the main checkout. This skill helps a repo write a good `run`. The mod knows nothing about any project; every rule about *what* is worth a nudge lives in the repo.
 
 If the argument is an error message from the mod's red band, this is a fix: go to step 1, read the error against the contract below, fix that, and run step 6.
 

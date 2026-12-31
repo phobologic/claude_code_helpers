@@ -10,7 +10,8 @@ import type { Hashes, NudgeView } from '../types'
 // hash of run, trust and every file trust lists, plus the commit, in
 // ~/.claude/project-nudge.json. It runs the script at session start and after
 // each main-loop turn, and shows what it says in a band above the prompt. If
-// any pinned file changes, it stops running the script and asks again.
+// any pinned file changes, it stops running the script and asks again. It stays
+// off in a linked worktree and in a side session.
 //
 // The script's contract (version 1): exit 0 and print one JSON object.
 //   { "version": 1, "nudge": null }                    nothing to do, no band
@@ -106,6 +107,23 @@ async function allowlistPath($: Dollar): Promise<string> {
 // that job. Any launcher marks such a session by setting this to its own name.
 async function isSideSession($: Dollar): Promise<boolean> {
   return Boolean(await $.env.get('CLAUDE_SIDE_SESSION'))
+}
+
+// A linked worktree is made for one piece of work, so the repo's next step does
+// not belong there, and as a new path it would ask for approval every time. Its
+// git dir is its own while the common dir is the main checkout's; in a main
+// checkout or a submodule the two are the same. Outside git there are none.
+async function isLinkedWorktree($: Dollar, root: string): Promise<boolean> {
+  try {
+    const git = await $.process.run(['git', 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], {
+      cwd: root,
+      timeoutMs: 5000,
+    })
+    const [gitDir, commonDir] = git.stdout.trim().split('\n')
+    return git.exitCode === 0 && gitDir !== commonDir
+  } catch {
+    return false // git is missing
+  }
 }
 
 // ---- the pinned files ------------------------------------------------------
@@ -247,6 +265,7 @@ async function evaluate($: Dollar): Promise<Outcome> {
   if (await isSideSession($)) return NONE
   const root = await repoRoot($)
   if (!(await $.fs.exists(`${root}/.claude/nudge`))) return NONE
+  if (await isLinkedWorktree($, root)) return NONE
 
   let entry: Entry | undefined
   try {
