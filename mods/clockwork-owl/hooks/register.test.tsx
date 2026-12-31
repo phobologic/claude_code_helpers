@@ -55,16 +55,33 @@ async function bubbleText(ui: { find: (q: { type: 'Text'; text?: RegExp }) => Pr
   return (await ui.find({ type: 'Text', text: re }))?.text
 }
 
-test('the owl draws beside the prompt and greets, on terminal and desktop', async ($, on) => {
+test('the owl draws beside the prompt and greets', async ($, on) => {
   world(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
 
-  for (const surface of ['terminal', 'desktop'] as const) {
-    const ui = await $.ui.mount({ ...CELL, surface })
-    expect(await ui.find({ type: 'Text', text: /▀/, in: 'owl' })).toBeDefined()
-    const greeting = LINES.greeting.map(l => l.replace(/[.?]/g, '\\$&')).join('|')
-    expect(await bubbleText(ui, new RegExp(greeting))).toBeDefined()
-    await ui.unmount()
+  const ui = await $.ui.mount({ ...CELL, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /▀/, in: 'owl' })).toBeDefined()
+  const greeting = LINES.greeting.map(l => l.replace(/[.?]/g, '\\$&')).join('|')
+  expect(await bubbleText(ui, new RegExp(greeting))).toBeDefined()
+  await ui.unmount()
+})
+
+test('a desktop client attached to a terminal session draws no owl', async ($, on) => {
+  world(on)
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await ui.find({ type: 'Client' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a session that did not start in a terminal keeps the owl off, Haiku included', async ($, on) => {
+  const { w, clock } = world(on)
+  for (const surface of ['desktop', null] as const) {
+    await $.session.start({ cwd: ROOT, surface, isInteractive: true })
+    await $.command.run({ command: 'owl', args: 'say' } as never)
+    await clock.settle()
+    expect(w.asked.length).toBe(0)
   }
 })
 

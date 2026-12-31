@@ -310,8 +310,9 @@ a session loads it from a folder you own.
 - A brass owl, 12 columns by 6 rows of half-block pixels, floating just above the
   prompt, flush with the right edge (a `BesidePrompt` cell). It can't sit higher: the
   terminal lets a float reach only 8 rows above the prompt (`floatRows`). It needs
-  the fullscreen layout in the terminal, or the desktop app's Code tab, and hides
-  when there is no room to float.
+  the fullscreen layout, and hides when there is no room to float.
+  Terminal only: a session started in the desktop app has no owl, no `/owl` and no
+  Haiku calls, and a desktop client attached to a terminal session doesn't draw him.
   It stays off in a side session (`CLAUDE_SIDE_SESSION` set).
 - Moods: idle, working (glances around now and then), waiting (a permission prompt
   in the main loop), failed (a test run failed, held 45 s), happy (tests green again,

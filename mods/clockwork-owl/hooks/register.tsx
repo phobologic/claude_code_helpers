@@ -394,7 +394,8 @@ export const register: Register = on => {
     sessionStart = sessionStart || now
     lastActivity = now
     nextBlink = now + 8000
-    isOff = Boolean(await $.env.get('CLAUDE_SIDE_SESSION'))
+    // Terminal only: a desktop session starts on another surface, or on none yet.
+    isOff = e.surface !== 'terminal' || Boolean(await $.env.get('CLAUDE_SIDE_SESSION'))
     await $.tool.register({ name: 'owl_check', description: CHECK_DESCRIPTION, inputSchema: CHECK_SCHEMA })
     if (isOff) return result
 
@@ -548,7 +549,8 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
-    if (isOff || (e.surface !== 'terminal' && e.surface !== 'desktop')) return next(e)
+    // The desktop app can attach to a terminal session, so each draw checks too.
+    if (isOff || e.surface !== 'terminal') return next(e)
     const p = await read($, prefs)
     if (p.isHidden) return next(e)
     const { floatColumns, floatRows } = e.props
