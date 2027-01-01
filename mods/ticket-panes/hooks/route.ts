@@ -9,9 +9,8 @@ import { decideSwitch } from './switch'
 // calls `openSidePane` once per click, inside its open lock, and opens the read-only pane when it
 // throws (D13). In order:
 // 1. A live agent named for the ticket (E3) outside our record is focused (E11).
-// 2. The record's side pane is still open but its agent has exited (the side session closes its
-//    own panes when the person leaves it, so this is a Claude that crashed or was killed, or a
-//    close that failed): the pane is closed, with its activity pane, and the ticket launched.
+// 2. The record's side pane is still open but its agent has exited (a pane closes with its
+//    program, so this is a close that failed): the pane is closed, and the ticket launched.
 // 3. It shows the ticket: its agent is focused.
 // 4. It shows another ticket: its agent is `decideSwitch`'s to switch from or keep (D3).
 // 5. Otherwise the ticket is launched in a new side pane.
@@ -56,12 +55,10 @@ function opened(launched: Launched): OpenResult {
   return { kind: 'opened', ...launched }
 }
 
-// Step 2: the record's activity pane closes first (E4), then its side pane; readSide showed both
-// ours. They close by pane id, not through exitAgent: an agent's name is free
-// once it exits, and by now it may name a live agent in another session's pane, which exitAgent's
-// keys and `/exit` would reach.
+// Step 2: the record's side pane closes; readSide showed it ours. It closes by pane id, not
+// through exitAgent: an agent's name is free once it exits, and by now it may name a live agent in
+// another session's pane, which exitAgent's keys and `/exit` would reach.
 async function closeSide($: EngineInterface, side: Side): Promise<void> {
-  if (side.activityPaneId !== undefined) await closePane($, side.activityPaneId)
   await closePane($, side.paneId)
 }
 

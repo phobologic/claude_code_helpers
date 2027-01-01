@@ -186,10 +186,9 @@ test("AC: a side session's composed prompt ends with a section holding the ticke
   expect(text).toContain(`\`${FILE}\``)
   expect(text).toContain(`<ticket-file>\n${V1}\n</ticket-file>`)
   expect(text).toContain('must not edit')
-  expect(text).toContain('backlog epic')
+  expect(text).toContain('run tk')
   expect(text).toContain('`.tmp/`')
   expect(text).toContain('must not commit or push')
-  expect(text).toContain('no status changes')
   expect(text).toContain('Ticket x-ab12 changed; its current text:')
 })
 
@@ -237,7 +236,7 @@ test("a ticket file that can't be read still leaves the rules, and says where th
 test('with no tickets folder at all, the section says so and keeps the rules', async ($, on) => {
   world(on, { TICKET_PANES_TICKET: 'x-ab12' })
   const text = (await compose($))[1]?.text ?? ''
-  expect(text).toContain('backlog epic')
+  expect(text).toContain('must not edit')
   expect(text).toContain("The ticket's file could not be read (no tickets folder was found). Run `tk show x-ab12` for its text.")
 })
 
@@ -758,174 +757,21 @@ test('AC (session 3 of 3): a child `claude -p` in the launch folder right after 
 })
 
 // ---------- leaving the side Claude ----------
-// The main session runs in terminal t1, shown in pane p1. The side pane p2 shows the side
-// session's own terminal, t2 (LAUNCHED's HC_TERMINAL_ID), and the run-activity pane p3 below it
-// shows t3. The record is kept under the main session's terminal. The side pane closes by itself
-// when its Claude exits, so the side session closes only the activity pane.
+// The side pane p2 shows the side session's own terminal, t2 (LAUNCHED's HC_TERMINAL_ID), and
+// closes by itself when its Claude exits. The record here is one an older version stored, naming
+// a second pane, p3: the side session leaves that alone too.
 
-const SIDE_RECORD = {
-  ticketId: 'x-ab12',
-  paneId: 'p2',
-  paneTerminalId: 't2',
-  agentName: 'tp-x-ab12',
-  activityPaneId: 'p3',
-  activityTerminalId: 't3',
-  activityTicketId: 'x-ab12',
-}
-const LAYOUT = { p1: 't1', p2: 't2', p3: 't3' }
-const TERMINALS = { t1: {}, t2: { status: 'idle' }, t3: {} } as const
-
-// A world whose store holds the side pane's record, with each pane showing its terminal.
-function paned(w: World): World {
-  w.stored = { 'side:t1': SIDE_RECORD }
-  w.herdr = new HerdrWorld({ terminals: TERMINALS, panes: LAYOUT })
-  return w
-}
-
-// The Herdr calls among the world's events.
-function herdrRuns(w: World): string[] {
-  return w.events.filter(event => event.startsWith('hc ') || event.startsWith('app '))
-}
-
-test("AC: /exit in the side pane closes the activity pane below it after the engine's end step, and leaves its own pane to close with its Claude", async ($, on) => {
-  const w = paned(world(on, LAUNCHED))
+test('a side session that ends, however it ends, closes no pane and asks Herdr nothing', async ($, on) => {
+  const w = world(on, LAUNCHED)
+  w.stored = {
+    'side:t1': { ticketId: 'x-ab12', paneId: 'p2', paneTerminalId: 't2', agentName: 'tp-x-ab12', activityPaneId: 'p3', activityTerminalId: 't3', activityTicketId: 'x-ab12' },
+  }
+  w.herdr = new HerdrWorld({ terminals: { t1: {}, t2: { status: 'idle' }, t3: {} }, panes: { p1: 't1', p2: 't2', p3: 't3' } })
   await start($)
-  expect(await end($, 'prompt_input_exit', 'S1')).toEqual({ sessionId: 'S1' })
-  expect(w.events).toEqual(['end', 'app ls', 'app pane.close p3'])
-  expect([...w.herdr.panes.keys()]).toEqual(['p1', 'p2'])
-  // The record is only read: the main session's next look drops what is gone.
+  for (const reason of ['prompt_input_exit', 'clear', 'resume', 'other', 'logout'] as const) {
+    expect(await end($, reason, 'S1'), reason).toEqual({ sessionId: 'S1' })
+  }
+  expect(w.events).toEqual(['end', 'end', 'end', 'end', 'end'])
+  expect([...w.herdr.panes.keys()]).toEqual(['p1', 'p2', 'p3'])
   expect(w.records).toEqual([])
 })
-
-test("leaving makes each Herdr call with the end step's short bound", async ($, on) => {
-  const w = paned(world(on, LAUNCHED))
-  await end($, 'prompt_input_exit', 'S1')
-  expect(w.herdr.timeouts).toEqual([400, 400])
-})
-
-test('AC: with no activity pane, leaving closes nothing and asks Herdr nothing', async ($, on) => {
-  const w = paned(world(on, LAUNCHED))
-  const { activityPaneId, activityTerminalId, activityTicketId, ...side } = SIDE_RECORD
-  w.stored = { 'side:t1': side }
-  await end($, 'prompt_input_exit', 'S1')
-  expect(herdrRuns(w)).toEqual([])
-  expect([...w.herdr.panes.keys()]).toEqual(['p1', 'p2', 'p3'])
-})
-
-test('AC: /clear, /resume and any other end of a side session close no pane', async ($, on) => {
-  const w = paned(world(on, LAUNCHED))
-  await start($)
-  for (const reason of ['clear', 'resume', 'other', 'logout'] as const) await end($, reason, 'S1')
-  expect(herdrRuns(w)).toEqual([])
-})
-
-test('AC: a main session that ends with prompt_input_exit closes no pane', async ($, on) => {
-  const main = paned(world(on, { TICKETS_DIR: DIR, HC_TERMINAL_ID: 't1' }))
-  await end($, 'prompt_input_exit', 'S1')
-  expect(herdrRuns(main)).toEqual([])
-})
-
-test('a side session outside herdr (no HC_TERMINAL_ID) closes no pane when it is left', async ($, on) => {
-  const w = paned(world(on, SIDE_ENV))
-  await end($, 'prompt_input_exit', 'S1')
-  expect(herdrRuns(w)).toEqual([])
-})
-
-test('a side session whose HC_TERMINAL_ID is empty closes no pane when it is left', async ($, on) => {
-  const w = paned(world(on, { ...SIDE_ENV, HC_TERMINAL_ID: '' }))
-  await end($, 'prompt_input_exit', 'S1')
-  expect(herdrRuns(w)).toEqual([])
-})
-
-// The kind decides, and a side role names its ticket, as for the hooks above: a kept role in a
-// herdr terminal with one but not the other closes nothing.
-test('a kept role of kind main that names a ticket closes no pane when it is left', async ($, on) => {
-  const main = paned(world(on, LAUNCHED, { kind: 'main', sideTicket: 'x-ab12', hcTerminalId: 't2' }))
-  await end($, 'prompt_input_exit', 'S1')
-  expect(herdrRuns(main)).toEqual([])
-})
-
-test('a kept role of kind side that names no ticket closes no pane when it is left', async ($, on) => {
-  const side = paned(world(on, LAUNCHED, { kind: 'side', hcTerminalId: 't2' }))
-  await end($, 'prompt_input_exit', 'S1')
-  expect(herdrRuns(side)).toEqual([])
-})
-
-test('a kept side role in a herdr terminal is the side session: leaving closes its activity pane', async ($, on) => {
-  const side = paned(world(on, LAUNCHED, { kind: 'side', sideTicket: 'x-ab12', hcTerminalId: 't2' }))
-  await end($, 'prompt_input_exit', 'S1')
-  expect(herdrRuns(side)).toEqual(['app ls', 'app pane.close p3'])
-})
-
-test("AC: a child `claude` in another folder, leaving with the pane's variables, closes no pane", async ($, on) => {
-  rootedAt(on, TEMP)
-  const w = paned(world(on, LAUNCHED))
-  await startChild($, TEMP, true)
-  await end($, 'prompt_input_exit', 'T1')
-  expect(herdrRuns(w)).toEqual([])
-})
-
-test("AC: a child `claude -p` in the launch folder, leaving with the pane's variables, closes no pane", async ($, on) => {
-  drawsNowhere(on)
-  const w = paned(world(on, LAUNCHED))
-  await startChild($, '/repo', false)
-  await end($, 'prompt_input_exit', 'T1')
-  expect(herdrRuns(w)).toEqual([])
-})
-
-test('AC (E9): an activity pane already closed (a switch got there first) or now showing another terminal is not closed', async ($, on) => {
-  const w = paned(world(on, LAUNCHED))
-  w.herdr = new HerdrWorld({ terminals: TERMINALS, panes: { p1: 't1', p2: 't2' } })
-  await end($, 'prompt_input_exit', 'S1')
-  expect(herdrRuns(w)).toEqual(['app ls'])
-  // The pane id now shows a terminal the record never had in it.
-  w.events = []
-  w.herdr = new HerdrWorld({ terminals: { ...TERMINALS, t9: {} }, panes: { p1: 't1', p2: 't2', p3: 't9' } })
-  await end($, 'prompt_input_exit', 'S1')
-  expect(herdrRuns(w)).toEqual(['app ls'])
-  expect([...w.herdr.panes.keys()]).toEqual(['p1', 'p2', 'p3'])
-})
-
-test('AC: Herdr failing or not answering: the end still resolves, closes nothing on a guess, and shows no toast', async ($, on) => {
-  const w = paned(world(on, LAUNCHED))
-  for (const failed of [{ message: 'no window (faked)' }, 'rejects'] as const) {
-    w.events = []
-    w.herdr = new HerdrWorld({ terminals: TERMINALS, panes: LAYOUT, fails: { 'app ls': failed } })
-    expect(await end($, 'prompt_input_exit', 'S1'), JSON.stringify(failed)).toEqual({ sessionId: 'S1' })
-    expect(w.events, JSON.stringify(failed)).toEqual(['end', 'app ls'])
-  }
-  // The window answers but the close fails: passed over.
-  for (const failed of [{ message: 'no pane p3 (faked)' }, 'rejects'] as const) {
-    w.events = []
-    w.herdr = new HerdrWorld({ terminals: TERMINALS, panes: LAYOUT, fails: { 'app pane.close': failed } })
-    expect(await end($, 'prompt_input_exit', 'S1'), JSON.stringify(failed)).toEqual({ sessionId: 'S1' })
-    expect(w.events, JSON.stringify(failed)).toEqual(['end', 'app ls', 'app pane.close p3'])
-  }
-})
-
-test('a store that cannot be read closes nothing and asks Herdr nothing, with no toast', async ($, on) => {
-  on('store.keys', {}, () => ({ deny: 'the store is locked (faked)' }))
-  const w = paned(world(on, LAUNCHED))
-  expect(await end($, 'prompt_input_exit', 'S1')).toEqual({ sessionId: 'S1' })
-  expect(w.events).toEqual(['end'])
-})
-
-test("every record naming this side terminal counts, under any main session's key, with one window look; others are left alone", async ($, on) => {
-  const w = paned(world(on, LAUNCHED))
-  w.stored = {
-    'side:t1': SIDE_RECORD,
-    // A main session that ended unclicked left a record naming this terminal too.
-    'side:t5': { ...SIDE_RECORD, activityPaneId: 'p6', activityTerminalId: 't6' },
-    // Another side pane's record, and a key that is no side record.
-    'side:t7': { ...SIDE_RECORD, paneId: 'p8', paneTerminalId: 't8', activityPaneId: 'p9', activityTerminalId: 't9' },
-    [KEY]: { sessionId: 'S0', cwd: '/repo' },
-  }
-  w.herdr = new HerdrWorld({
-    terminals: { ...TERMINALS, t6: {}, t8: {}, t9: {} },
-    panes: { ...LAYOUT, p6: 't6', p8: 't8', p9: 't9' },
-  })
-  await end($, 'prompt_input_exit', 'S1')
-  expect(herdrRuns(w)).toEqual(['app ls', 'app pane.close p3', 'app pane.close p6'])
-  expect([...w.herdr.panes.keys()]).toEqual(['p1', 'p2', 'p8', 'p9'])
-})
-

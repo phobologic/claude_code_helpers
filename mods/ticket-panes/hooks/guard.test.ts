@@ -2,35 +2,25 @@ import type { EngineInterface, On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import { commandsIn, deniedGitOf, isSideOnFailure, onGuardFailure, placeOf, tkUseOf } from './guard'
+import { commandsIn, deniedGitOf, isSideOnFailure, onGuardFailure, placeOf } from './guard'
 import { forgetRole, role, roleRef } from './role'
 import type { Role } from './role'
 
-// guard.ts. The Bash reader (commandsIn, deniedGitOf, tkUseOf) is pure and is checked directly,
-// a row per rule so that dropping any one entry fails. The hook runs through the engine: the
-// plugin loads fresh for each test with no session.start, as after a reload, and the test's hooks
-// stand in for the world beneath it (the environment, the session root, the file system, the run
-// lookup, `tk backlog`, and the tools themselves). No real tk or run-tickets-status runs (K3).
+// guard.ts. The Bash reader (commandsIn, deniedGitOf) is pure and is checked directly, a row per
+// rule so that dropping any one entry fails. The hook runs through the engine: the plugin loads
+// fresh for each test with no session.start, as after a reload, and the test's hooks stand in for
+// the world beneath it (the environment, the session root, the file system, and the tools
+// themselves). The guard runs no process: one it ran would show in `runs`.
 
 const ROOT = '/repo'
 const SIDE_ENV = { TICKET_PANES_TICKET: 'x-ab12', TICKETS_DIR: '/repo/.tickets' }
 const MAIN_ENV = { TICKETS_DIR: '/repo/.tickets', HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1' }
-// The backlog epic, and the epic of the run that holds the side ticket.
-const BACKLOG = 'x-cd34'
-const RUN_EPIC = 'x-ef56'
 const FAILED = { deny: 'ticket side agent guard failed' }
-const LOOKUP = ['run-tickets-status', '--find-ticket', 'x-ab12']
-
-type Exit = { code: number; stdout?: string; stderr?: string }
 
 type World = {
   // The paths that exist, each with where it lands (`null`: it exists but leads nowhere, as a
   // dangling link does). Any other path is missing.
   paths: Record<string, string | null>
-  // How the run lookup (R2) exits: a running run holds the ticket, none does, or it can't tell.
-  lookup: Exit
-  // How `tk backlog` exits; undefined refuses the call.
-  backlog: Exit | undefined
   // The session root, and whether reading it is refused.
   root: string
   isRootRefused: boolean
@@ -40,15 +30,9 @@ type World = {
   ran: string[]
 }
 
-const IN_RUN: Exit = { code: 0, stdout: '{"run_id": "wf_1", "state": "running"}\n' }
-const NOT_IN_RUN: Exit = { code: 1 }
-const LOOKUP_FAILS: Exit = { code: 2, stderr: 'run-tickets-status: not inside a git repository\n' }
-
 function world(on: On, env: Record<string, string>, init: Partial<World> = {}): World {
   const w: World = {
     paths: { '/': '/', [ROOT]: ROOT },
-    lookup: IN_RUN,
-    backlog: { code: 0, stdout: `${BACKLOG}\n` },
     root: ROOT,
     isRootRefused: false,
     runs: [],
@@ -67,9 +51,7 @@ function world(on: On, env: Record<string, string>, init: Partial<World> = {}): 
   })
   on('process.run', ($, e) => {
     w.runs.push({ argv: [...e.argv], cwd: e.init?.cwd, timeoutMs: e.init?.timeoutMs })
-    const exit = e.argv[0] === 'tk' ? w.backlog : w.lookup
-    if (exit === undefined) return { deny: 'tk is not here' }
-    return { value: { exitCode: exit.code, stdout: exit.stdout ?? '', stderr: exit.stderr ?? '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { deny: 'no program is here' }
   })
   on('tool.call', { tool: 'Bash' }, ($, e) => {
     w.ran.push(`Bash ${e.command}`)
@@ -214,63 +196,17 @@ test('deniedGitOf passes over global options, and those that take a value take t
   expect(valued.map(option => [option, deniedGitOf(['git', option, 'commit', 'status'])])).toStrictEqual(valued.map(option => [option, undefined]))
 })
 
-test('tkUseOf lets each allow-listed subcommand through, as itself or under super', () => {
-  const allowed = ['show', 'ls', 'list', 'query', 'ready', 'blocked', 'closed', 'help', '--help', '-h', 'add-note', 'backlog', 'show-multi', 'epic-status', 'epic-tree', 'triage']
-  expect(allowed.map(sub => [sub, tkUseOf(['tk', sub, 'x'])])).toStrictEqual(allowed.map(sub => [sub, undefined]))
-  expect(allowed.map(sub => [sub, tkUseOf(['tk', 'super', sub])])).toStrictEqual(allowed.map(sub => [sub, undefined]))
-  // A bare tk, and a bare tk super, run tk's help.
-  expect(tkUseOf(['tk'])).toBeUndefined()
-  expect(tkUseOf(['tk', 'super'])).toBeUndefined()
-  expect(tkUseOf(['tk', 'dep', 'tree', 'x'])).toBeUndefined()
-  expect(tkUseOf(['tk', 'dep', 'cycle'])).toBeUndefined()
-  expect(tkUseOf(['tk', 'super', 'dep', 'tree', 'x'])).toBeUndefined()
-})
-
-test('tkUseOf names any other subcommand, super read as the one after it', () => {
-  for (const sub of ['close', 'start', 'status', 'reopen', 'link', 'undep', 'set', 'edit']) expect(tkUseOf(['tk', sub, 'x'])).toStrictEqual({ label: `tk ${sub}` })
-  expect(tkUseOf(['tk', 'super', 'status', 'x-ab12', 'open'])).toStrictEqual({ label: 'tk status' })
-  expect(tkUseOf(['tk', 'dep', 'x', 'y'])).toStrictEqual({ label: 'tk dep' })
-  expect(tkUseOf(['tk', 'dep'])).toStrictEqual({ label: 'tk dep' })
-  // tree and cycle are allowed only after dep.
-  expect(tkUseOf(['tk', 'close', 'tree'])).toStrictEqual({ label: 'tk close' })
-  expect(tkUseOf(['tk', 'start', 'cycle'])).toStrictEqual({ label: 'tk start' })
-  // super is read only right after tk.
-  expect(tkUseOf(['tk', 'show', 'super'])).toBeUndefined()
-})
-
-test('tkUseOf finds tk by its basename, after assignments, env and a group\'s opening', () => {
-  const lines = [['/usr/local/bin/tk', 'close'], ['env', 'A=1', '/usr/local/bin/tk', 'close'], ['/usr/bin/env', 'tk', 'close'], ['A=1', 'tk', 'close'], ['(', 'tk', 'close'], ['{', 'tk', 'close'], ['!', 'tk', 'close'], ['!{tk', 'close'], ['', 'tk', 'close']]
-  expect(lines.map(words => tkUseOf(words))).toStrictEqual(lines.map(() => ({ label: 'tk close' })))
-  for (const words of [['echo', 'tk', 'close'], ['tkx', 'close'], ['atk', 'close'], ['tk/', 'close'], ['1A=1', 'tk', 'close'], []]) expect(tkUseOf(words)).toBeUndefined()
-})
-
 // The reserved words a command can follow, each passed over before the command name.
 const RESERVED_WORDS = ['if', 'then', 'elif', 'else', 'do', 'while', 'until', 'time']
 
-test('tk and git are found after a reserved word that begins a command', () => {
-  expect(RESERVED_WORDS.map(w => [w, tkUseOf([w, 'tk', 'close', 'x'])])).toStrictEqual(RESERVED_WORDS.map(w => [w, { label: 'tk close' }]))
+test('git is found after a reserved word that begins a command', () => {
   expect(RESERVED_WORDS.map(w => [w, deniedGitOf([w, 'git', 'commit'])])).toStrictEqual(RESERVED_WORDS.map(w => [w, 'commit']))
   // More than one, and with `!` after.
-  expect(tkUseOf(['if', '!', 'tk', 'close', 'x'])).toStrictEqual({ label: 'tk close' })
+  expect(deniedGitOf(['if', '!', 'git', 'commit'])).toBe('commit')
   expect(deniedGitOf(['while', 'time', 'git', 'push'])).toBe('push')
   // Only at the front: as an argument a reserved word is a word.
-  expect(tkUseOf(['echo', 'do', 'tk', 'close'])).toBeUndefined()
   expect(deniedGitOf(['echo', 'then', 'git', 'commit'])).toBeUndefined()
-  expect(tkUseOf(['tk', 'show', 'do'])).toBeUndefined()
-})
-
-test('tkUseOf reads a create\'s --parent as tk does: the last one, never an option\'s value', () => {
-  expect(tkUseOf(['tk', 'create', 't'])).toStrictEqual({ label: 'tk create', parent: undefined })
-  expect(tkUseOf(['tk', 'create', '-d', '$(cat .tmp/d.md)', 't', '--parent', BACKLOG])).toStrictEqual({ label: 'tk create', parent: BACKLOG })
-  expect(tkUseOf(['tk', 'super', 'create', 't', '--parent', RUN_EPIC, '--parent', BACKLOG])).toStrictEqual({ label: 'tk create', parent: BACKLOG })
-  expect(tkUseOf(['tk', 'create', '--parent', BACKLOG, '--parent', RUN_EPIC])).toStrictEqual({ label: 'tk create', parent: RUN_EPIC })
-  expect(tkUseOf(['tk', 'create', '--parent'])).toStrictEqual({ label: 'tk create', parent: undefined })
-  // Each option that takes a value takes the word after it: here `--parent`, so BACKLOG is the title.
-  const valued = ['-d', '--description', '--design', '--acceptance', '-p', '--priority', '-t', '--type', '-a', '--assignee', '--external-ref', '--tags']
-  expect(valued.map(option => [option, tkUseOf(['tk', 'create', option, '--parent', BACKLOG])])).toStrictEqual(
-    valued.map(option => [option, { label: 'tk create', parent: undefined }]),
-  )
-  expect(tkUseOf(['tk', 'create', '--parent', '--parent', BACKLOG])).toStrictEqual({ label: 'tk create', parent: '--parent' })
+  expect(deniedGitOf(['git', 'show', 'do'])).toBeUndefined()
 })
 
 // ---------- the role a failed guard acts on ----------
@@ -373,7 +309,7 @@ test('AC: in a side session, after a reload, Edit or Write outside .tmp/ is refu
   }
   expect(denial(await write($, '/repo/src/a.ts'))).toContain('/repo/src/a.ts is not there')
   expect(w.ran).toStrictEqual([])
-  // No run lookup for a write.
+  // No process runs for a write.
   expect(w.runs).toStrictEqual([])
 })
 
@@ -515,141 +451,54 @@ test('a kept role of kind side that names no ticket is not guarded', async ($, o
   expect(w.ran).toStrictEqual(['Write /repo/src/a.ts'])
 })
 
-// ---------- Bash in a side session (D5, D6) ----------
+// ---------- Bash in a side session (D5) ----------
 
-const DENIED_IN_RUN = [
-  'tk close x-ab12',
-  'tk super status x-ab12 open',
-  'env A=1 /usr/local/bin/tk start x-ab12',
-  `ID=$(tk create "t" --parent ${RUN_EPIC})`,
-  `tk create -d "$(cat .tmp/d.md)" "t" --parent ${RUN_EPIC}`,
-  '(tk close x-ab12)',
-  'tk add-note x-ab12 "n"\ntk close x-ab12',
-  'tk create "t"',
-  'git status && tk reopen x-ab12',
-  'echo "`tk close x-ab12`"',
-]
-
-test('AC: while the side ticket is in a running run, tk beyond the allow-list is refused', async ($, on) => {
+test('tk runs in full in a side session, and the guard runs no process for it', async ($, on) => {
   const w = world(on, SIDE_ENV)
-  const answers = await denials($, DENIED_IN_RUN)
-  for (const [command, deny] of answers) {
-    expect([command, deny]).toStrictEqual([command, expect.stringContaining('side agent for ticket x-ab12, which is in the running /run-tickets run wf_1')])
-  }
-  expect(answers.map(([, deny]) => deny?.match(/`(tk [a-z-]+)` is refused/)?.[1])).toStrictEqual([
-    'tk close',
-    'tk status',
-    'tk start',
-    'tk create',
-    'tk create',
-    'tk close',
-    'tk close',
-    'tk create',
-    'tk reopen',
-    'tk close',
-  ])
-  expect(w.ran).toStrictEqual([])
-})
-
-test('AC: in a running run, notes, reads and follow-ups under the backlog epic run', async ($, on) => {
-  const w = world(on, SIDE_ENV)
-  const commands = ['tk add-note x-ab12 "n"', 'tk epic-tree', `tk create -d "$(cat .tmp/d.md)" "t" --parent ${BACKLOG}`, 'tk show x-ab12 | head -5', 'tk dep tree x-ab12']
+  const commands = [
+    'tk close x-ab12',
+    'tk super status x-ab12 open',
+    'env A=1 /usr/local/bin/tk start x-ab12',
+    'ID=$(tk create "t" --parent x-ef56)',
+    '(tk close x-ab12)',
+    'tk add-note x-ab12 "n"\ntk close x-ab12',
+    'tk create "t"',
+    'git status && tk reopen x-ab12',
+    'for t in x-ab12 x-cd34; do tk close "$t"; done',
+  ]
   expect(await denials($, commands)).toStrictEqual(commands.map(command => [command, undefined]))
   expect(w.ran).toStrictEqual(commands.map(command => `Bash ${command}`))
-})
-
-test('the run is looked up only for tk the allow-list does not take, and the backlog only then', async ($, on) => {
-  const w = world(on, SIDE_ENV)
-  await denials($, ['tk show x-ab12', 'tk add-note x-ab12 "n" && tk epic-tree', 'ls -la', 'echo tk close x-ab12'])
   expect(w.runs).toStrictEqual([])
-  await bash($, `tk create "t" --parent ${BACKLOG}`)
-  expect(w.runs).toStrictEqual([
-    { argv: LOOKUP, cwd: ROOT, timeoutMs: 20_000 },
-    { argv: ['tk', 'backlog'], cwd: ROOT, timeoutMs: 10_000 },
-  ])
 })
 
-test('a refusal names the backlog epic for follow-ups, and what else is allowed', async ($, on) => {
-  world(on, SIDE_ENV)
-  const deny = denial(await bash($, 'tk close x-ab12')) ?? ''
-  expect(deny).toContain('notes (`tk add-note x-ab12 ...`)')
-  expect(deny).toContain(`follow-ups under the backlog epic (\`tk create ... --parent ${BACKLOG}\`)`)
-  expect(deny).toContain('reading tickets (tk show, ls, list, query, ready, blocked, closed, help, show-multi, epic-status, epic-tree, triage, dep tree, dep cycle)')
-  expect(deny).not.toContain('tk backlog ensure')
-})
-
-test('with no backlog epic, or none that can be read, a create is refused and the refusal says how to make one', async ($, on) => {
-  const w = world(on, SIDE_ENV)
-  const create = `tk create "t" --parent ${BACKLOG}`
-  const outs: (Exit | undefined)[] = [
-    { code: 1, stderr: 'tk backlog: no backlog epic\n' },
-    // An answer that is no id: nothing, more than an id, or an id with an exit that is not 0.
-    { code: 0, stdout: '\n' },
-    { code: 0, stdout: `${BACKLOG} ${RUN_EPIC}\n` },
-    { code: 3, stdout: `${BACKLOG}\n` },
-    undefined,
-  ]
-  for (const out of outs) {
-    w.backlog = out
-    const deny = denial(await bash($, create)) ?? ''
-    expect([out, deny]).toStrictEqual([out, expect.stringContaining('`tk backlog ensure` makes one')])
-    expect(deny).toContain('`tk create ... --parent <backlog id>`, the id `tk backlog` prints')
-  }
-  // A create with no parent, or an empty one, is refused when there is no backlog epic either.
-  w.backlog = { code: 0, stdout: '' }
-  expect(denial(await bash($, 'tk create "t" --parent ""'))).toContain('`tk create` is refused')
-  expect(denial(await bash($, 'tk create "t"'))).toContain('`tk create` is refused')
-  w.backlog = { code: 1 }
-  expect(denial(await bash($, 'tk create "t"'))).toContain('`tk create` is refused')
-  expect(w.ran).toStrictEqual([])
-})
-
-test('AC: when the side ticket is not in a running run, or the lookup fails, tk close runs', async ($, on) => {
-  const w = world(on, SIDE_ENV, { lookup: NOT_IN_RUN })
-  expect(denial(await bash($, 'tk close x-ab12'))).toBeUndefined()
-  w.lookup = LOOKUP_FAILS
-  expect(denial(await bash($, 'tk close x-ab12'))).toBeUndefined()
-  w.lookup = { code: 0, stdout: 'not json' }
-  expect(denial(await bash($, 'tk create "t" --parent x-ef56'))).toBeUndefined()
-  expect(w.ran).toStrictEqual(['Bash tk close x-ab12', 'Bash tk close x-ab12', 'Bash tk create "t" --parent x-ef56'])
-  // Not in a run, no backlog is looked up.
-  expect(w.runs.map(run => run.argv[0])).toStrictEqual(['run-tickets-status', 'run-tickets-status', 'run-tickets-status'])
-})
-
-test('AC: commit-making git is refused in a side session, in a run or not', async ($, on) => {
+test('AC: commit-making git is refused in a side session', async ($, on) => {
   const commands = ['git commit -m x', 'git -C . commit -m x', 'git merge main', 'git push', 'cd sub && git rebase main', 'tk show x-ab12; git cherry-pick abc']
   const w = world(on, SIDE_ENV)
-  for (const lookup of [IN_RUN, NOT_IN_RUN, LOOKUP_FAILS]) {
-    w.lookup = lookup
-    const answers = await denials($, commands)
-    expect(answers.map(([, deny]) => deny?.match(/`(git [a-z-]+)` is refused/)?.[1])).toStrictEqual([
-      'git commit',
-      'git commit',
-      'git merge',
-      'git push',
-      'git rebase',
-      'git cherry-pick',
-    ])
-    expect(answers[0]?.[1]).toContain('side agent for ticket x-ab12: it may not make or publish commits')
-    expect(w.ran).toStrictEqual([])
-    // Refused without a lookup.
-    expect(w.runs).toStrictEqual([])
-  }
+  const answers = await denials($, commands)
+  expect(answers.map(([, deny]) => deny?.match(/`(git [a-z-]+)` is refused/)?.[1])).toStrictEqual([
+    'git commit',
+    'git commit',
+    'git merge',
+    'git push',
+    'git rebase',
+    'git cherry-pick',
+  ])
+  expect(answers[0]?.[1]).toContain('side agent for ticket x-ab12: it may not make or publish commits')
+  expect(w.ran).toStrictEqual([])
+  // Refused without running a process.
+  expect(w.runs).toStrictEqual([])
 })
 
-test('tk and git in a loop or a conditional are judged like any other', async ($, on) => {
+test('git in a loop or a conditional is judged like any other', async ($, on) => {
   const w = world(on, SIDE_ENV)
-  expect(denial(await bash($, 'for t in x-ab12 x-cd34; do tk close "$t"; done'))).toContain('`tk close` is refused')
   expect(denial(await bash($, 'if git diff --quiet; then echo same; else git commit -am x; fi'))).toContain('`git commit` is refused')
   expect(denial(await bash($, 'while true; do git pull; done'))).toContain('`git pull` is refused')
   expect(w.ran).toStrictEqual([])
 })
 
-test('git is refused after a tk use, and a refusal names the use it refuses', async ($, on) => {
-  const w = world(on, SIDE_ENV, { lookup: NOT_IN_RUN })
+test('git is refused after a tk command', async ($, on) => {
+  const w = world(on, SIDE_ENV)
   expect(denial(await bash($, 'tk close x-ab12 && git commit -m x'))).toContain('`git commit` is refused')
-  w.lookup = IN_RUN
-  expect(denial(await bash($, `tk create "t" --parent ${BACKLOG} && tk close x-ab12`))).toContain('`tk close` is refused')
   expect(w.ran).toStrictEqual([])
 })
 
@@ -660,7 +509,7 @@ test('git that makes no commit runs in a side session', async ($, on) => {
   expect(w.ran).toHaveLength(4)
 })
 
-test('text that cannot be split runs, in a run or not', async ($, on) => {
+test('text that cannot be split runs', async ($, on) => {
   const w = world(on, SIDE_ENV)
   expect(denial(await bash($, 'tk close x-ab12 "unclosed'))).toBeUndefined()
   expect(denial(await bash($, 'git commit -m "$(cat .tmp/m'))).toBeUndefined()
@@ -675,14 +524,14 @@ test('AC: in a main session every call goes on, and nothing is looked up', async
   expect(denial(await edit($, '/repo/src/a.ts'))).toBeUndefined()
   expect(denial(await write($, 'src/a.ts'))).toBeUndefined()
   expect(denial(await notebook($, '/elsewhere/n.ipynb'))).toBeUndefined()
-  for (const command of ['git commit -m x', 'tk close x-ab12', `tk create "t" --parent ${RUN_EPIC}`]) expect(denial(await bash($, command))).toBeUndefined()
+  for (const command of ['git commit -m x', 'tk close x-ab12', 'tk create "t" --parent x-ef56']) expect(denial(await bash($, command))).toBeUndefined()
   expect(w.ran).toStrictEqual([
     'Edit /repo/src/a.ts',
     'Write src/a.ts',
     'NotebookEdit /elsewhere/n.ipynb',
     'Bash git commit -m x',
     'Bash tk close x-ab12',
-    `Bash tk create "t" --parent ${RUN_EPIC}`,
+    'Bash tk create "t" --parent x-ef56',
   ])
   expect(w.runs).toStrictEqual([])
 })

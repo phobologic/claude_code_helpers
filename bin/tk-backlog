@@ -31,7 +31,7 @@ DESCRIPTION = (
     "(pre-existing bugs, low-priority polish, ideas) land here instead of in the epic "
     "that found them, so that epic can finish. Never close this epic. Before filing a "
     "finding anywhere, run `tk backlog find <path> <symbol>` and add a note to a match "
-    "instead of creating a duplicate. Work through it with `/run-tickets <ids>` or "
+    "instead of creating a duplicate. Work through it with `/orchestrate <ids>` or "
     "`tk triage --epic <this id>`."
 )
 

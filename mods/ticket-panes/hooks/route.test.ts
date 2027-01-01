@@ -22,7 +22,6 @@ const DIR = '/repo/.tickets'
 const ENV: Record<string, string> = { HC_TERMINAL_ID: MAIN, TICKETS_DIR: DIR }
 
 const AB12: SideRecord = { ticketId: 'x-ab12', paneId: 'p2', paneTerminalId: 't2', agentName: 'tp-x-ab12' }
-const AB12_ACTIVITY: SideRecord = { ...AB12, activityPaneId: 'p3', activityTerminalId: 't3', activityTicketId: 'x-ab12' }
 const CD34: SideRecord = { ticketId: 'x-cd34', paneId: 'p2', paneTerminalId: 't2', agentName: 'tp-x-cd34' }
 // x-ab12's recorded conversation (R3), which a click resumes.
 const AB12_SESSION = { [`session:${DIR}:x-ab12`]: { sessionId: 'S1', cwd: '/repo' } }
@@ -34,8 +33,6 @@ function agent(name: string, status: Status): FakeTerminal {
 
 // A terminal whose program has ended, still shown in its pane (a close that failed, say).
 const ENDED: FakeTerminal = { state: 'finished', exitCode: 1, argv: ['claude'] }
-// A run-activity pane's watch.
-const WATCH: FakeTerminal = { argv: ['run-tickets-status'] }
 
 // Another main session's side agent for x-ab12, in its own pane.
 const THEIRS = { terminals: { t35: agent('tp-x-ab12', 'idle') }, panes: { p35: 't35' } }
@@ -202,7 +199,7 @@ test('AC: with no record, a click launches the ticket in a new side pane and ret
   ])
   // A record whose side pane is no longer ours counts as none: readSide drops it, and the pane is
   // left alone.
-  const stranger = fake({ store: { [KEY]: AB12 }, world: { terminals: { t9: WATCH }, panes: { p2: 't9' } } })
+  const stranger = fake({ store: { [KEY]: AB12 }, world: { terminals: { t9: { argv: ['sh'] } }, panes: { p2: 't9' } } })
   expect(await openSidePane(stranger.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'p10' })
   expect(steps(stranger)).toEqual(['app ls', listed('tp-x-ab12'), ...launchSteps(10, 'tp-x-ab12', true)])
   expect(stranger.world.panes.get('p2')).toBe('t9')
@@ -258,35 +255,33 @@ test('AC: with the record showing the ticket and its agent live, a click focuses
   }
 })
 
-test('AC: after the side Claude exited and its panes closed, a click on its ticket splits a fresh pane that resumes the recorded conversation', async () => {
-  // The side pane closed as its Claude ended, and the activity pane below it as the side session
-  // left; hc still keeps both terminals as finished. The record still names both panes.
-  const f = fake({ store: { [KEY]: AB12_ACTIVITY, ...AB12_SESSION }, world: { terminals: { t2: ENDED, t3: { ...WATCH, state: 'finished' } } } })
-  expect(await openSidePane(f.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'p4' })
-  expect(steps(f)).toEqual(['app ls', 'app ls', listed('tp-x-ab12'), ...launchSteps(4, 'tp-x-ab12', false)])
+test('AC: after the side Claude exited and its pane closed, a click on its ticket splits a fresh pane that resumes the recorded conversation', async () => {
+  // The side pane closed as its Claude ended; hc still keeps its terminal as finished. The record
+  // still names the pane.
+  const f = fake({ store: { [KEY]: AB12, ...AB12_SESSION }, world: { terminals: { t2: ENDED } } })
+  expect(await openSidePane(f.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'p3' })
+  expect(steps(f)).toEqual(['app ls', listed('tp-x-ab12'), ...launchSteps(3, 'tp-x-ab12', false)])
   expect(f.world.splitArgvs()[0]?.slice(-4)).toEqual(['--resume', 'S1', '-n', 'ticket x-ab12'])
-  expect(f.store.get(KEY)).toStrictEqual(recordOf('x-ab12', 4))
+  expect(f.store.get(KEY)).toStrictEqual(recordOf('x-ab12', 3))
 })
 
-test('AC: with the record\'s pane still open and its agent exited, a click closes its panes and splits a fresh one that resumes the conversation', async () => {
+test('AC: with the record\'s pane still open and its agent exited, a click closes its pane and splits a fresh one that resumes the conversation', async () => {
   // A Claude that crashed or was killed while its pane stayed, or a close that failed as it exited.
   const f = fake({
-    store: { [KEY]: AB12_ACTIVITY, ...AB12_SESSION },
-    world: { terminals: { t2: ENDED, t3: WATCH }, panes: { p2: 't2', p3: 't3' } },
+    store: { [KEY]: AB12, ...AB12_SESSION },
+    world: { terminals: { t2: ENDED }, panes: { p2: 't2' } },
   })
-  expect(await openSidePane(f.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'p4' })
+  expect(await openSidePane(f.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'p3' })
   expect(steps(f)).toEqual([
-    'app ls',
     'app ls',
     'hc get t2',
     listed('tp-x-ab12'),
     listed('tp-x-ab12'),
-    'app pane.close p3',
     'app pane.close p2',
-    ...launchSteps(4, 'tp-x-ab12', false),
+    ...launchSteps(3, 'tp-x-ab12', false),
   ])
-  expect([...f.world.panes.keys()]).toEqual(['p1', 'p4'])
-  expect(f.store.get(KEY)).toStrictEqual(recordOf('x-ab12', 4))
+  expect([...f.world.panes.keys()]).toEqual(['p1', 'p3'])
+  expect(f.store.get(KEY)).toStrictEqual(recordOf('x-ab12', 3))
   // A live terminal in the pane that no longer carries the agent's label counts as exited too.
   const relabeled = fake({ store: { [KEY]: AB12 }, world: { terminals: { t2: { status: 'idle', argv: ['claude'] } }, panes: { p2: 't2' } } })
   expect(await openSidePane(relabeled.$, 'x-ab12')).toStrictEqual({ kind: 'opened', paneId: 'p3' })
@@ -315,28 +310,23 @@ test('a focus the window refuses rejects with a SidePaneError naming agent focus
 
 // ---------- steps 2 and 4: the record shows another ticket ----------
 
-test('AC: with the record showing another ticket whose agent exited, a click closes its panes and launches the clicked one', async () => {
-  const f = fake({ store: { [KEY]: AB12_ACTIVITY }, world: { terminals: { t2: ENDED, t3: WATCH }, panes: { p2: 't2', p3: 't3' } } })
-  expect(await openSidePane(f.$, 'x-cd34')).toStrictEqual({ kind: 'opened', paneId: 'p4' })
+test('AC: with the record showing another ticket whose agent exited, a click closes its pane and launches the clicked one', async () => {
+  const f = fake({ store: { [KEY]: AB12 }, world: { terminals: { t2: ENDED }, panes: { p2: 't2' } } })
+  expect(await openSidePane(f.$, 'x-cd34')).toStrictEqual({ kind: 'opened', paneId: 'p3' })
   expect(steps(f)).toEqual([
-    'app ls',
     'app ls',
     'hc get t2',
     listed('tp-x-cd34'),
     listed('tp-x-ab12'),
-    'app pane.close p3',
     'app pane.close p2',
-    ...launchSteps(4, 'tp-x-cd34', true),
+    ...launchSteps(3, 'tp-x-cd34', true),
   ])
   // Each call has a time of its own: 10 s, and 45 s for launch's wait for Claude.
-  const waitAt = steps(f).indexOf('hc wait t4')
+  const waitAt = steps(f).indexOf('hc wait t3')
   expect(f.world.stepTimeouts()).toEqual(steps(f).map((_, at) => (at === waitAt ? 45_000 : 10_000)))
-  expect([...f.world.panes.keys()]).toEqual(['p1', 'p4'])
-  expect(f.store.get(KEY)).toStrictEqual(recordOf('x-cd34', 4))
-  // With no activity pane, only the side pane closes.
-  const plain = fake({ store: { [KEY]: AB12 }, world: { terminals: { t2: ENDED }, panes: { p2: 't2' } } })
-  expect(await openSidePane(plain.$, 'x-cd34')).toStrictEqual({ kind: 'opened', paneId: 'p3' })
-  expect(changes(plain)).toEqual(['app pane.close p2', ...launchChanges(3, 'tp-x-cd34', true)])
+  expect([...f.world.panes.keys()]).toEqual(['p1', 'p3'])
+  expect(f.store.get(KEY)).toStrictEqual(recordOf('x-cd34', 3))
+  expect(changes(f)).toEqual(['app pane.close p2', ...launchChanges(3, 'tp-x-cd34', true)])
 })
 
 test('closing a side pane whose agent exited sends nothing to an agent that took its name since', async () => {

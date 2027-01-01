@@ -62,12 +62,12 @@ const NOT_FOUND = 'file not found'
 // ---------- the file ----------
 
 // tk's own lines: the heading it puts above the first note, and the `**<UTC time>**` line it
-// writes above each one (bin/run-tickets-plan reads notes the same way).
+// writes above each one.
 const NOTES_HEADING = /^## Notes\s*$/
 const NOTE_STAMP = /^\*\*\d{4}-\d\d-\d\dT[\d:.]+Z?\*\*\s*$/
-// E18: what starts the acceptance criteria, as bin/run-tickets-plan's AC_RE finds them.
+// E18: what starts the acceptance criteria.
 const CRITERIA_START = /^\s*(#+\s*acceptance criteria|\*\*acceptance criteria\*\*|acceptance criteria:)/i
-// What ends them, as the planner's count of them stops: a line led by `#` or `**`, though not by
+// What ends them: a line led by `#` or `**`, though not by
 // `**-` (a bold flag such as `**--watch**` opens no section).
 const NEXT_HEADING = /^\s*(#|\*\*(?!-))/
 // A line that opens a fenced code block: three or more backticks or tildes, after any indent. The

@@ -1,7 +1,7 @@
 import type { EngineInterface, FsStat, ProcessRunInit, ProcessRunResult } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
-import { SidePaneError, agentName, agentStatus, closeOwnPanes, exitAgent, isIdle, isShown, launch, readSide, updateSide } from './herdr'
+import { SidePaneError, agentName, agentStatus, exitAgent, isIdle, isShown, launch, readSide, updateSide } from './herdr'
 import type { Side, SideRecord } from './herdr'
 import { HerdrWorld, NEW_ID, PX_PER_COL } from './herdr-world'
 import type { Failure, FakeTerminal, WorldInit } from './herdr-world'
@@ -28,7 +28,8 @@ const NEEDS_ANSWER = 'x-ab12 needs an answer in the side pane'
 const LABEL = 'ticket-panes.agent=tp-x-ab12'
 
 const RECORD: SideRecord = { ticketId: 'x-ab12', paneId: 'p2', paneTerminalId: 't2', agentName: 'tp-x-ab12' }
-const WITH_ACTIVITY: SideRecord = { ...RECORD, activityPaneId: 'p3', activityTerminalId: 't3', activityTicketId: 'x-ab12' }
+// The record as an older version stored it, naming a second pane (p3) the mod no longer opens.
+const OLDER = { ...RECORD, activityPaneId: 'p3', activityTerminalId: 't3', activityTicketId: 'x-ab12' }
 
 const BOOM: Failure = { kind: 'server', message: 'herdr failed (faked)' }
 
@@ -508,49 +509,11 @@ test("launch needs the main session's hc terminal, a pane showing it, and a tick
   expect([...closed.store.keys()]).toEqual([])
 })
 
-test("a launch over another ticket's record records the launched ticket and drops the old activity part", async () => {
-  const stale: SideRecord = { ticketId: 'x-cd34', paneId: 'p9', paneTerminalId: 't9', agentName: 'tp-x-cd34', activityPaneId: 'p8', activityTerminalId: 't8', activityTicketId: 'x-cd34' }
+test("a launch over another ticket's record records the launched ticket", async () => {
+  const stale: SideRecord = { ticketId: 'x-cd34', paneId: 'p9', paneTerminalId: 't9', agentName: 'tp-x-cd34' }
   const f = fake({ store: { [KEY]: stale } })
   expect(await launch(f.$, 'x-ab12')).toStrictEqual({ paneId: 'p2' })
   expect(f.store.get(KEY)).toStrictEqual(RECORD)
-})
-
-// A stale record of an earlier side pane, with its activity pane: what the record still says while
-// a launch's resume fails.
-function staleWorld(activity = 't3', init: WorldInit = {}): WorldInit {
-  return mainWorld({ ...init, terminals: { t2: {}, [activity]: {} }, panes: { p2: 't2', p3: activity } }, 400)
-}
-
-test('AC: before the E13 retry closes the side pane, the recorded activity pane closes while it is ours, and its fields are cleared', async () => {
-  const f = fake({ folders: [WORKTREE], store: { [KEY]: WITH_ACTIVITY }, world: staleWorld('t3', { starts: ['exits'] }) })
-  await resumable(f)
-  expect(await launch(f.$, 'x-ab12')).toStrictEqual({ paneId: 'p5' })
-  expect(coarse(f)).toEqual([...started('t4'), 'app ls', 'app pane.close p3', 'app pane.close p4', 'uuidgen', ...started('t5')])
-  expect(f.store.get(KEY)).toStrictEqual({ ...RECORD, paneId: 'p5', paneTerminalId: 't5' })
-  expect(f.seen.toasts).toEqual([STARTED_OVER])
-  expect(f.world.panes.has('p3')).toBe(false)
-  // An activity pane that is no longer ours is left open; its fields are cleared all the same.
-  const other = fake({ folders: [WORKTREE], store: { [KEY]: WITH_ACTIVITY }, world: staleWorld('t8', { starts: ['exits'] }) })
-  await resumable(other)
-  // With t8 in the world, the splits take p9 and p10.
-  expect(await launch(other.$, 'x-ab12')).toStrictEqual({ paneId: 'p10' })
-  expect(coarse(other).slice(5, 8)).toEqual(['app ls', 'app pane.close p9', 'uuidgen'])
-  expect(other.world.panes.has('p3')).toBe(true)
-  expect(other.store.get(KEY)).toStrictEqual({ ...RECORD, paneId: 'p10', paneTerminalId: 't10' })
-})
-
-test('before the E13 retry, an activity pane look Herdr does not answer leaves that pane open and the retry goes on', async () => {
-  for (const out of [new Error('process.run: herdr-app ls ran past its timeout'), written(1, JSON.stringify({ error: 'no window' }))]) {
-    const f = fake({ folders: [WORKTREE], store: { [KEY]: WITH_ACTIVITY }, world: staleWorld('t3', { starts: ['exits'] }) })
-    await resumable(f)
-    // The second look at the window is the activity pane's.
-    override(f, isAppLs, n => (n === 2 ? out : undefined))
-    expect(await launch(f.$, 'x-ab12'), String(out)).toStrictEqual({ paneId: 'p5' })
-    expect(coarse(f).slice(5, 8)).toEqual(['app ls', 'app pane.close p4', 'uuidgen'])
-    expect(f.world.panes.has('p3')).toBe(true)
-    expect(f.store.get(KEY)).toStrictEqual({ ...RECORD, paneId: 'p5', paneTerminalId: 't5' })
-    expect(f.seen.toasts).toEqual([STARTED_OVER])
-  }
 })
 
 test('when the E13 retry cannot split a fresh pane, the record of the closed one goes too', async () => {
@@ -567,9 +530,9 @@ test('when the E13 retry cannot split a fresh pane, the record of the closed one
 
 // ---------- readSide and updateSide ----------
 
-// The side pane p2 showing the agent's terminal t2, and the activity pane p3 showing t3.
-function sideWorld(side: FakeTerminal = {}, activity = 't3', init: WorldInit = {}): WorldInit {
-  return mainWorld({ ...init, terminals: { t2: side, [activity]: {} }, panes: { p2: 't2', p3: activity } })
+// The side pane p2 showing the agent's terminal t2.
+function sideWorld(side: FakeTerminal = {}, init: WorldInit = {}): WorldInit {
+  return mainWorld({ ...init, terminals: { t2: side }, panes: { p2: 't2' } })
 }
 
 const LIVE_AGENT: FakeTerminal = { status: 'working', labels: { 'ticket-panes.agent': 'tp-x-ab12' } }
@@ -597,36 +560,16 @@ const UNANSWERED_LS: [string, ProcessRunResult | Error, string][] = [
 
 test('AC: a side pane look Herdr does not answer throws herdr-app ls, with the record kept and nothing closed', async () => {
   for (const [label, out, reason] of UNANSWERED_LS) {
-    const f = fake({ store: { [KEY]: WITH_ACTIVITY }, world: sideWorld() })
+    const f = fake({ store: { [KEY]: RECORD }, world: sideWorld() })
     override(f, isAppLs, () => out)
     const error = await failure(readSide(f.$))
     expect(error.step, label).toBe('herdr-app ls')
     expect(error.message, label).toBe(`herdr-app ls: ${reason}`)
     expect(f.world.steps(), label).toEqual(['app ls'])
-    expect(f.store.get(KEY), label).toStrictEqual(WITH_ACTIVITY)
+    expect(f.store.get(KEY), label).toStrictEqual(RECORD)
     expect(f.seen.writes, label).toEqual([])
-    expect([...f.world.panes.keys()], label).toEqual(['p1', 'p2', 'p3'])
+    expect([...f.world.panes.keys()], label).toEqual(['p1', 'p2'])
   }
-})
-
-test('AC: with the side pane ours, an activity pane look Herdr does not answer throws and keeps the activity fields', async () => {
-  for (const [label, out, reason] of UNANSWERED_LS) {
-    const f = fake({ store: { [KEY]: WITH_ACTIVITY }, world: sideWorld() })
-    override(f, isAppLs, n => (n === 2 ? out : undefined))
-    const error = await failure(readSide(f.$))
-    expect(error.message, label).toBe(`herdr-app ls: ${reason}`)
-    expect(f.world.steps(), label).toEqual(['app ls', 'app ls'])
-    expect(f.store.get(KEY), label).toStrictEqual(WITH_ACTIVITY)
-    expect(f.seen.writes, label).toEqual([])
-    expect([...f.world.panes.keys()], label).toEqual(['p1', 'p2', 'p3'])
-  }
-  // With the side pane gone, the activity pane is not closed on a guess, and the record stays.
-  const f = fake({ store: { [KEY]: WITH_ACTIVITY }, world: mainWorld({ terminals: { t3: {} }, panes: { p3: 't3' } }) })
-  override(f, isAppLs, n => (n === 2 ? new Error('process.run: herdr-app ls ran past its timeout') : undefined))
-  expect((await failure(readSide(f.$))).step).toBe('herdr-app ls')
-  expect(f.world.steps()).toEqual(['app ls', 'app ls'])
-  expect(f.store.get(KEY)).toStrictEqual(WITH_ACTIVITY)
-  expect(f.world.panes.has('p3')).toBe(true)
 })
 
 test('AC: with the side pane ours, an agent look hc does not answer throws hc get, with the record unchanged', async () => {
@@ -635,31 +578,15 @@ test('AC: with the side pane ours, an agent look hc does not answer throws hc ge
     [BOOM, 'hc get: herdr failed (faked)'],
   ]
   for (const [failed, message] of cases) {
-    // An activity pane no longer ours would be dropped from the record: the agent's look comes
-    // first, so a look that throws leaves even that unwritten.
-    const f = fake({ store: { [KEY]: WITH_ACTIVITY }, world: sideWorld(LIVE_AGENT, 't8', { fails: { 'hc get t2': failed } }) })
+    const f = fake({ store: { [KEY]: RECORD }, world: sideWorld(LIVE_AGENT, { fails: { 'hc get t2': failed } }) })
     const error = await failure(readSide(f.$))
     expect(error.step, message).toBe('hc get')
     expect(error.message).toBe(message)
-    expect(f.world.steps()).toEqual(['app ls', 'app ls', 'hc get t2'])
-    expect(f.store.get(KEY)).toStrictEqual(WITH_ACTIVITY)
+    expect(f.world.steps()).toEqual(['app ls', 'hc get t2'])
+    expect(f.store.get(KEY)).toStrictEqual(RECORD)
     expect(f.seen.writes).toEqual([])
-    expect([...f.world.panes.keys()]).toEqual(['p1', 'p2', 'p3'])
+    expect([...f.world.panes.keys()]).toEqual(['p1', 'p2'])
   }
-})
-
-test('AC: when the side part is dropped, the recorded activity pane is closed while it is still ours', async () => {
-  const f = fake({ store: { [KEY]: WITH_ACTIVITY }, world: mainWorld({ terminals: { t3: {} }, panes: { p3: 't3' } }) })
-  expect(await readSide(f.$)).toBeUndefined()
-  expect(f.world.steps()).toEqual(['app ls', 'app ls', 'app pane.close p3'])
-  expect(f.store.has(KEY)).toBe(false)
-  expect(f.world.terminals.get('t3')?.state).toBe('finished')
-  // One the window shows another terminal in is left open.
-  const other = fake({ store: { [KEY]: WITH_ACTIVITY }, world: mainWorld({ terminals: { t8: {} }, panes: { p3: 't8' } }) })
-  expect(await readSide(other.$)).toBeUndefined()
-  expect(other.world.steps()).toEqual(['app ls', 'app ls'])
-  expect(other.world.panes.has('p3')).toBe(true)
-  expect(other.store.has(KEY)).toBe(false)
 })
 
 test('AC: with the side pane ours, sideAgentLive is true only while hc shows its terminal live and labeled with the agent name', async () => {
@@ -679,16 +606,27 @@ test('AC: with the side pane ours, sideAgentLive is true only while hc shows its
   }
 })
 
-test('with the side pane ours, an activity pane no longer ours is dropped from the record and left open', async () => {
-  const f = fake({ store: { [KEY]: WITH_ACTIVITY }, world: sideWorld({}, 't8') })
-  expect(await readSide(f.$)).toStrictEqual({ ...RECORD, sideAgentLive: false })
-  expect(f.world.steps()).toEqual(['app ls', 'app ls', 'hc get t2'])
-  expect(f.store.get(KEY)).toStrictEqual(RECORD)
+test('a record an older version stored with more fields reads as the record without them, and the pane they name is left open', async () => {
+  const world = mainWorld({ terminals: { t2: LIVE_AGENT, t3: {} }, panes: { p2: 't2', p3: 't3' } })
+  const f = fake({ store: { [KEY]: OLDER }, world })
+  expect(await readSide(f.$)).toStrictEqual({ ...RECORD, sideAgentLive: true })
+  expect(f.world.steps()).toEqual(['app ls', 'hc get t2'])
   expect(f.world.panes.has('p3')).toBe(true)
-  // Both ours: the record stands as it was, unwritten.
-  const both = fake({ store: { [KEY]: WITH_ACTIVITY }, world: sideWorld(LIVE_AGENT) })
-  expect(await readSide(both.$)).toStrictEqual({ ...WITH_ACTIVITY, sideAgentLive: true })
-  expect(both.seen.writes).toEqual([])
+  // With its side pane gone it is dropped like any other, the other pane still left open.
+  const gone = fake({ store: { [KEY]: OLDER }, world: mainWorld({ terminals: { t3: {} }, panes: { p3: 't3' } }) })
+  expect(await readSide(gone.$)).toBeUndefined()
+  expect(gone.world.steps()).toEqual(['app ls'])
+  expect(gone.store.has(KEY)).toBe(false)
+  expect(gone.world.panes.has('p3')).toBe(true)
+  // A write of it keeps only the record's own fields.
+  const kept = fake({ store: { [KEY]: OLDER } })
+  let given: SideRecord | undefined
+  await updateSide(kept.$, old => {
+    given = old
+    return old
+  })
+  expect(given).toStrictEqual(RECORD)
+  expect(kept.store.get(KEY)).toStrictEqual(RECORD)
 })
 
 test('no record, or a stored value whose side part is not whole, reads as none and asks Herdr nothing', async () => {
@@ -703,42 +641,29 @@ test('no record, or a stored value whose side part is not whole, reads as none a
   for (const junk of [null, 'p2', 7]) expect(await readSide(fake({ store: { [KEY]: junk } }).$)).toBeUndefined()
 })
 
-test('an activity part is taken only whole', async () => {
-  for (const key of ['activityPaneId', 'activityTerminalId', 'activityTicketId']) {
-    const f = fake({ store: { [KEY]: { ...WITH_ACTIVITY, [key]: undefined } } })
-    let given: SideRecord | undefined
-    await updateSide(f.$, old => {
-      given = old
-      return old
-    })
-    expect(given, key).toStrictEqual(RECORD)
-    expect(f.store.get(KEY)).toStrictEqual(RECORD)
-  }
-})
-
 test("a record written while the pane's folder was kept (paneCwd) reads and writes back without it", async () => {
-  const f = fake({ store: { [KEY]: { ...WITH_ACTIVITY, paneCwd: '/repo' } } })
+  const f = fake({ store: { [KEY]: { ...RECORD, paneCwd: '/repo' } } })
   let given: SideRecord | undefined
   await updateSide(f.$, old => {
     given = old
     return old
   })
-  expect(given).toStrictEqual(WITH_ACTIVITY)
-  expect(f.store.get(KEY)).toStrictEqual(WITH_ACTIVITY)
+  expect(given).toStrictEqual(RECORD)
+  expect(f.store.get(KEY)).toStrictEqual(RECORD)
 })
 
-test("updateSide writes only the record's own fields; undefined, or a record without its side part, removes it", async () => {
+test("updateSide writes only the record's own fields; undefined, or a record that is not whole, removes it", async () => {
   const f = fake()
-  const side: Side = { ...WITH_ACTIVITY, sideAgentLive: true }
-  expect(await updateSide(f.$, () => side)).toStrictEqual(WITH_ACTIVITY)
-  expect(f.store.get(KEY)).toStrictEqual(WITH_ACTIVITY)
+  const side: Side = { ...RECORD, sideAgentLive: true }
+  expect(await updateSide(f.$, () => side)).toStrictEqual(RECORD)
+  expect(f.store.get(KEY)).toStrictEqual(RECORD)
   let given: SideRecord | undefined
   await updateSide(f.$, old => {
     given = old
-    return old && { ...old, activityTicketId: 'x-cd34' }
+    return old && { ...old, ticketId: 'x-cd34' }
   })
-  expect(given).toStrictEqual(WITH_ACTIVITY)
-  expect(f.store.get(KEY)).toStrictEqual({ ...WITH_ACTIVITY, activityTicketId: 'x-cd34' })
+  expect(given).toStrictEqual(RECORD)
+  expect(f.store.get(KEY)).toStrictEqual({ ...RECORD, ticketId: 'x-cd34' })
   expect(await updateSide(f.$, () => undefined)).toBeUndefined()
   expect(f.store.has(KEY)).toBe(false)
   await updateSide(f.$, () => RECORD)
@@ -857,99 +782,6 @@ test('E5: the pane closes once its terminal has ended, checked up to 10 times 50
   expect(checks(blind)).toBe(1)
   expect(blind.seen.slept).toEqual([])
   expect(blind.world.steps().at(-1)).toBe('app pane.close p2')
-})
-
-// ---------- closeOwnPanes: the side session leaving ----------
-// Run as the side session would: its own terminal is t2, and the record is under the main
-// session's terminal, which the side session does not know. The side pane is not closed here: it
-// closes by itself when its Claude exits.
-
-const OWN_PANES: WorldInit = mainWorld({ terminals: { t2: {}, t3: {} }, panes: { p2: 't2', p3: 't3' } })
-
-test('AC: leaving closes the activity pane below the side pane while it is ours, leaves the side pane, and writes nothing', async () => {
-  const f = fake({ store: { 'side:t40': WITH_ACTIVITY, [`session:${DIR}:x-ab12`]: { sessionId: 'S1', cwd: '/repo' } }, world: OWN_PANES })
-  await closeOwnPanes(f.$, 't2')
-  expect(f.world.steps()).toEqual(['app ls', 'app pane.close p3'])
-  // Each call leaves room in session.end's 1.5 s for the ones after it.
-  expect(f.world.stepTimeouts()).toEqual([400, 400])
-  expect([...f.world.panes.keys()]).toEqual(['p1', 'p2'])
-  expect(f.seen.writes).toEqual([])
-  expect(f.store.get('side:t40')).toStrictEqual(WITH_ACTIVITY)
-  expect(f.seen.toasts).toEqual([])
-})
-
-test('leaving with no activity pane on record, or no record of this terminal, asks Herdr nothing', async () => {
-  const records: Record<string, unknown>[] = [
-    {},
-    { [KEY]: RECORD },
-    // Another side pane's record: its activity pane is not below this one.
-    { [KEY]: { ...WITH_ACTIVITY, paneTerminalId: 't9' } },
-    // A record-shaped value under a key that holds no side record.
-    { [`session:${DIR}:x-ab12`]: WITH_ACTIVITY },
-    // An activity part that is not whole.
-    { [KEY]: { ...WITH_ACTIVITY, activityTerminalId: undefined } },
-    // A side part that is not whole: no record, as readSide reads it.
-    { [KEY]: { ...WITH_ACTIVITY, agentName: undefined } },
-  ]
-  for (const store of records) {
-    const f = fake({ store, world: OWN_PANES })
-    await closeOwnPanes(f.$, 't2')
-    expect(f.world.steps(), JSON.stringify(store)).toEqual([])
-    expect(f.world.panes.has('p3')).toBe(true)
-  }
-})
-
-test("leaving finds this terminal's record among others, under any main session's terminal", async () => {
-  const f = fake({ store: { [KEY]: { ...WITH_ACTIVITY, paneTerminalId: 't9' }, 'side:t40': WITH_ACTIVITY }, world: OWN_PANES })
-  await closeOwnPanes(f.$, 't2')
-  expect(f.world.steps()).toEqual(['app ls', 'app pane.close p3'])
-})
-
-test('a stale record naming this terminal ahead of the live one leaves its pane open and still lets the live activity pane close', async () => {
-  // Left by a main session that ended unclicked: its activity pane id now shows another terminal.
-  const stale = { ...WITH_ACTIVITY, activityPaneId: 'p7', activityTerminalId: 't70' }
-  const world = mainWorld({ terminals: { t2: {}, t3: {}, t77: {} }, panes: { p2: 't2', p3: 't3', p7: 't77' } })
-  const f = fake({ store: { 'side:t0': stale, 'side:t40': WITH_ACTIVITY }, world })
-  await closeOwnPanes(f.$, 't2')
-  // One look at the window serves every record.
-  expect(f.world.steps()).toEqual(['app ls', 'app pane.close p3'])
-  expect([...f.world.panes.keys()]).toEqual(['p1', 'p2', 'p7'])
-})
-
-test('AC: an activity pane no longer ours is left open', async () => {
-  const f = fake({ store: { [KEY]: WITH_ACTIVITY }, world: mainWorld({ terminals: { t2: {}, t8: {} }, panes: { p2: 't2', p3: 't8' } }) })
-  await closeOwnPanes(f.$, 't2')
-  expect(f.world.steps()).toEqual(['app ls'])
-  expect(f.world.panes.has('p3')).toBe(true)
-})
-
-test('AC: panes already gone (a switch closed them first) are passed over: nothing thrown, nothing toasted', async () => {
-  const f = fake({ store: { [KEY]: WITH_ACTIVITY } })
-  await closeOwnPanes(f.$, 't2')
-  expect(f.world.steps()).toEqual(['app ls'])
-  expect(f.seen.toasts).toEqual([])
-})
-
-test('a look or close Herdr does not answer, or a store that cannot be read, is passed over without throwing', async () => {
-  for (const failed of ['rejects', { message: 'no window' }] as const) {
-    const look = fake({ store: { [KEY]: WITH_ACTIVITY }, world: { ...OWN_PANES, fails: { 'app ls': failed } } })
-    await closeOwnPanes(look.$, 't2')
-    expect(look.world.steps(), JSON.stringify(failed)).toEqual(['app ls'])
-    expect(look.world.panes.has('p3')).toBe(true)
-    const close = fake({ store: { [KEY]: WITH_ACTIVITY }, world: { ...OWN_PANES, fails: { 'app pane.close': failed } } })
-    await closeOwnPanes(close.$, 't2')
-    expect(close.world.steps(), JSON.stringify(failed)).toEqual(['app ls', 'app pane.close p3'])
-    expect(close.seen.toasts).toEqual([])
-  }
-  for (const noun of ['keys', 'get'] as const) {
-    const f = fake({ store: { [KEY]: WITH_ACTIVITY }, world: OWN_PANES })
-    f.$.store[noun] = async () => {
-      throw new Error('the store is locked (faked)')
-    }
-    await closeOwnPanes(f.$, 't2')
-    expect(f.world.steps(), noun).toEqual([])
-    expect(f.world.panes.has('p3')).toBe(true)
-  }
 })
 
 // ---------- isShown ----------

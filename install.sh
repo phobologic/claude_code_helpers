@@ -10,9 +10,8 @@
 #
 # Toolkits:
 #   base  the herdr skill, plus the worktree-snapshots and project-nudge mods
-#   dev   everything: all skills, agents, workflows, tk.md, optional_rules,
-#         bin/ scripts, the rules files, and the workflow-monitor and
-#         ticket-panes mods too
+#   dev   everything: all skills, agents, tk.md, optional_rules, bin/ scripts,
+#         the rules files, and the ticket-panes mod too
 #
 # Idempotent and converging: a run removes every link it owns (a symlink
 # pointing into this repo) that the chosen toolkit doesn't want, so switching
@@ -84,7 +83,6 @@ if [[ "$TOOLKIT" == dev ]]; then
   done
   want "$DOTFILES/tk.md"          "$CLAUDE/tk.md"
   want "$DOTFILES/agents"         "$CLAUDE/agents"
-  want "$DOTFILES/workflows"      "$CLAUDE/workflows"
   want "$DOTFILES/optional_rules" "$CLAUDE/optional_rules"
   for script in "$DOTFILES/bin"/*; do
     [[ -f "$script" ]] && want "$script" "$LOCAL_BIN/$(basename "$script")"
@@ -161,7 +159,9 @@ fi
 # --- mods as user-scope plugins ----------------------------------------------
 
 BASE_MODS=(worktree-snapshots project-nudge)
-DEV_MODS=(workflow-monitor ticket-panes)
+DEV_MODS=(ticket-panes)
+# Mods this repo no longer has: uninstalled wherever an earlier run installed them.
+RETIRED_MODS=(workflow-monitor)
 
 if [[ "$SKIP_PLUGINS" == 1 ]]; then
   echo "  skip: plugin registration (--skip-plugins)"
@@ -187,11 +187,11 @@ else
   has_plugin() { grep -qxF "$1" <<<"$USER_PLUGINS"; }
 
   install_mods=("${BASE_MODS[@]}")
-  remove_mods=()
+  remove_mods=("${RETIRED_MODS[@]}")
   if [[ "$TOOLKIT" == dev ]]; then
     install_mods+=("${DEV_MODS[@]}")
   else
-    remove_mods=("${DEV_MODS[@]}")
+    remove_mods+=("${DEV_MODS[@]}")
   fi
 
   for mod in "${install_mods[@]}"; do

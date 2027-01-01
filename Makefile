@@ -15,8 +15,5 @@ update:
 	$(MAKE) install
 
 test:
-	node tests/run-tickets-workflow.test.mjs
-	python3 tests/run-tickets-plan.test.py
-	python3 tests/run-tickets-scripts.test.py
-	python3 tests/wrap-epic-plan.test.py
+	python3 tests/tk-lanes.test.py
 	python3 tests/pdf-read.test.py

@@ -6,18 +6,17 @@ import { recordedSession } from './sessions'
 import { ticketsDir } from './tickets'
 
 // Herdr's side of a main session in Herdr (R4): the side-pane record, and starting and ending the
-// Claude agent in the side pane; and, for the side session itself, closing its activity pane as it
-// ends (`closeOwnPanes`). Herdr is two programs: herdr-core (`hc`), which runs terminals and
+// Claude agent in the side pane. Herdr is two programs: herdr-core (`hc`), which runs terminals and
 // reports each one's state, and herdr-app, the window that shows them in panes. This file holds
 // the mod's one runner for each, `hc` and `app`, and their answer readers `field` and `text`:
-// route.ts, switch.ts and activity.ts call Herdr through them too, so every file reads the same
-// answer the same way. Every call goes through `$.process.run` with a timeout of its own.
+// route.ts and switch.ts call Herdr through them too, so every file reads the same answer the same
+// way. Every call goes through `$.process.run` with a timeout of its own.
 // - `hc <args> --json` answers JSON on stdout, and on failure exits non-zero (3: not found) with
 //   `{ error: { kind, message } }` on stderr.
 // - `herdr-app ls` and `herdr-app do <command> <json>` answer JSON on stdout, and on failure exit 1
 //   with `{ error: "<message>" }` on stdout.
 // A pane runs its program directly (no shell around it), so a pane whose program ends closes by
-// itself: the side pane when its Claude exits, the activity pane when its watch stops.
+// itself: the side pane when its Claude exits.
 
 // How long a call may run. `hc wait` for a starting agent waits up to 30 s of its own, and the
 // exit's `hc wait` up to 10 s, so each gets more than that.
@@ -41,27 +40,19 @@ const PROBE_PX = 120
 // show the same widths twice running, at most COL_READS times, COL_GAP_MS apart.
 const COL_READS = 20
 const COL_GAP_MS = 60
-// Each call the side session makes as it ends. The whole `session.end` chain shares one short
-// bound (1.5 s by default).
-const END_MS = 400
 // The label that names a side agent's terminal (E3); `hc ls --label` finds it by this.
 export const AGENT_LABEL = 'ticket-panes.agent'
 
 // The side-pane record (E9), kept in `$.store` under `side:<the main session's hc terminal>`: the
-// side pane with the terminal it shows, its agent's name and, while there is one, the
-// run-activity pane below it with its terminal and the ticket it shows.
+// side pane with the terminal it shows, and its agent's name.
 export type SideRecord = {
   ticketId: string
   paneId: string
   paneTerminalId: string
   agentName: string
-  activityPaneId?: string
-  activityTerminalId?: string
-  activityTicketId?: string
 }
 
-// The record as `readSide` found it in Herdr: the parts no longer ours dropped, and whether the
-// side agent is live in its pane.
+// The record as `readSide` found it in Herdr, and whether the side agent is live in its pane.
 export type Side = SideRecord & { sideAgentLive: boolean }
 
 // What `launch` placed: the side pane, and `waiting` when Claude started on a question there.
@@ -80,13 +71,11 @@ export class SidePaneError extends Error {
 }
 
 export type Pane = { paneId: string; terminalId: string }
-type Activity = Required<Pick<SideRecord, 'activityPaneId' | 'activityTerminalId' | 'activityTicketId'>>
 // A call's answer: its result, or the code it gave (when it gave one) and why it failed. A failed
 // call has no result, so a reader of one finds nothing there.
 export type Ran = { isOk: true; result: unknown } | { isOk: false; result?: undefined; code?: string; reason: string }
 
 const SIDE_FIELDS = ['ticketId', 'paneId', 'paneTerminalId', 'agentName'] as const
-const ACTIVITY_FIELDS = ['activityPaneId', 'activityTerminalId', 'activityTicketId'] as const
 
 // ---------- reading answers ----------
 
@@ -262,49 +251,27 @@ function picked(value: unknown, fields: readonly string[]): Record<string, strin
   return found
 }
 
-function activityOf(value: unknown): Activity | undefined {
-  return picked(value, ACTIVITY_FIELDS) as Activity | undefined
-}
-
-// The record in `value` with only its own fields, or undefined when its side part is not whole.
-// The activity part is kept only whole.
+// The record in `value` with only its own fields, or undefined when it is not whole. Any other
+// field (an older version stored more) is left out.
 function recordOf(value: unknown): SideRecord | undefined {
-  const side = picked(value, SIDE_FIELDS) as SideRecord | undefined
-  return side === undefined ? undefined : { ...side, ...activityOf(value) }
+  return picked(value, SIDE_FIELDS) as SideRecord | undefined
 }
 
-// The record without its activity part: what stays when its activity pane goes.
-export function sidePart(record: SideRecord): SideRecord {
-  const { ticketId, paneId, paneTerminalId, agentName } = record
-  return { ticketId, paneId, paneTerminalId, agentName }
-}
-
-// The side-pane record with each pane checked in the window (E9), or undefined when there is none
+// The side-pane record with its pane checked in the window (E9), or undefined when there is none
 // or its side pane is no longer ours. A pane that is not ours is dropped from the record and never
-// closed; but when the side pane goes, the activity pane below it is closed while it is still
-// ours. `sideAgentLive` is true only when hc also shows the agent's terminal live. A look Herdr
-// does not answer throws its SidePaneError before the record is written or any pane closed, so a
-// hiccup loses nothing.
+// closed. `sideAgentLive` is true only when hc also shows the agent's terminal live. A look Herdr
+// does not answer throws its SidePaneError before the record is written, so a hiccup loses
+// nothing.
 export async function readSide($: EngineInterface): Promise<Side | undefined> {
   const key = await sideKey($)
   const record = recordOf(await $.store.get(key))
   if (record === undefined) return undefined
-  const isSideOurs = isYes(await isOurs($, record.paneId, record.paneTerminalId))
-  const activity = activityOf(record)
-  const ourActivity =
-    activity !== undefined && isYes(await isOurs($, activity.activityPaneId, activity.activityTerminalId)) ? activity : undefined
-  if (!isSideOurs) {
-    if (ourActivity !== undefined) await closePane($, ourActivity.activityPaneId)
+  if (!isYes(await isOurs($, record.paneId, record.paneTerminalId))) {
     await $.store.delete(key)
     return undefined
   }
   const sideAgentLive = isYes(await isAgentLive($, record.agentName, record.paneTerminalId))
-  let kept = record
-  if (activity !== undefined && ourActivity === undefined) {
-    kept = sidePart(record)
-    await $.store.set(key, kept)
-  }
-  return { ...kept, sideAgentLive }
+  return { ...record, sideAgentLive }
 }
 
 // Writes the side-pane record that `change` makes of the stored one (undefined when there is
@@ -470,8 +437,7 @@ async function startOf($: EngineInterface, terminal: string): Promise<Start> {
   return text(field(info, 'status'), 'state') === 'blocked' ? 'waiting' : 'ok'
 }
 
-// Records `pane` as ticket `id`'s side pane. A new pane has no activity pane below it yet, so any
-// activity part stored before goes.
+// Records `pane` as ticket `id`'s side pane.
 async function keepRecord($: EngineInterface, id: string, pane: Pane, name: string): Promise<void> {
   await updateSide($, () => ({ ticketId: id, paneId: pane.paneId, paneTerminalId: pane.terminalId, agentName: name }))
 }
@@ -484,16 +450,9 @@ function placed($: EngineInterface, id: string, pane: Pane, start: Start): Launc
   return { paneId: pane.paneId, waiting: true }
 }
 
-// Before the E13 retry: the recorded activity pane closes first while it is still ours, and the
-// record goes, since neither pane stays. A look Herdr does not answer leaves the activity pane
-// open, as one not ours.
+// Before the E13 retry: the record goes, since its pane does not stay.
 async function dropRecord($: EngineInterface): Promise<void> {
-  const key = await sideKey($)
-  const activity = activityOf(recordOf(await $.store.get(key)))
-  if (activity !== undefined && (await isOurs($, activity.activityPaneId, activity.activityTerminalId)) === 'yes') {
-    await closePane($, activity.activityPaneId)
-  }
-  await $.store.delete(key)
+  await $.store.delete(await sideKey($))
 }
 
 // E13: the recorded conversation did not start. Its pane closes and a fresh one starts a new
@@ -583,36 +542,4 @@ export async function exitAgent($: EngineInterface, terminal: string, paneId: st
   await hc($, ['keys', terminal, ...EXIT_KEYS])
   await waitForExit($, terminal)
   await closePane($, paneId)
-}
-
-// The whole activity parts of the records whose side terminal is `terminal`. The side session does
-// not know the main session's terminal the record is kept under, so it looks through every `side:`
-// record. A record whose main session ended unclicked stays in the store: so every record naming
-// this terminal counts, and only the window's look (E9) says which activity pane is ours.
-async function activitiesOver($: EngineInterface, terminal: string): Promise<Activity[]> {
-  const found: Activity[] = []
-  for (const key of await $.store.keys()) {
-    if (!key.startsWith('side:')) continue
-    const record = recordOf(await $.store.get(key))
-    const activity = record?.paneTerminalId === terminal ? activityOf(record) : undefined
-    if (activity !== undefined) found.push(activity)
-  }
-  return found
-}
-
-// The side session's activity pane as the person leaves its Claude (`/exit`, ctrl+c, ctrl+d),
-// while that is ours (E9; one window look for all the records naming this terminal). The side
-// pane itself closes when this process ends. The record is only read: the main session may be
-// writing it (a switch), and its next `readSide` drops a record whose side pane is gone. It never
-// throws: a store that cannot be read leaves the activity pane to that `readSide`, and a close of a
-// pane already gone or a look Herdr does not answer is passed over.
-export async function closeOwnPanes($: EngineInterface, terminal: string): Promise<void> {
-  // The runners, and so layout and closePane, never throw; only the store can.
-  const activities = await activitiesOver($, terminal).catch((): Activity[] => [])
-  if (activities.length === 0) return
-  const panes = await layout($, END_MS)
-  if (panes instanceof SidePaneError) return
-  for (const { activityPaneId, activityTerminalId } of activities) {
-    if (panes.get(activityTerminalId) === activityPaneId) await closePane($, activityPaneId, END_MS)
-  }
 }

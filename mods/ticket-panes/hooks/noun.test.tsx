@@ -14,10 +14,9 @@ import { paneTicketRef } from './role'
 // `/tickets-available` calls `$.ticketPanes.available({})`, and `/close-pane <id>` closes a pane
 // with `$.ui.close`, which raises `ui.close` as the person's close does (origin `plugin` there). The
 // test's hooks stand in for the world beneath: the environment, the clock, the store, the ticket
-// files, Herdr (hc and herdr-app, faked by herdr-world.ts) and the run lookup (faked by
-// `process.run`), and the surface's panes and toasts. They do not hook `ticketPanes.*`: the engine
-// refuses that (`the $ build failed (registered ticketPanes.open, but no loaded plugin provides
-// $.ticketPanes)`), and such a hook never runs.
+// files, Herdr (hc and herdr-app, faked by herdr-world.ts), and the surface's panes and toasts.
+// They do not hook `ticketPanes.*`: the engine refuses that (`the $ build failed (registered
+// ticketPanes.open, but no loaded plugin provides $.ticketPanes)`), and such a hook never runs.
 
 const DIR = '/repo/.tickets'
 // The main session runs in terminal t1, which the window shows in pane p1.
@@ -29,7 +28,7 @@ const PANE_ID = 'ticket-panes'
 const PANE_PROPS = { title: 'x-ab12', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} } as const
 const SURFACES = ['terminal', 'desktop'] as const
 const NO_ROOM = 'the terminal is 80 columns, under the 110 a pane needs (faked)'
-// Long enough for every wait of a launch (the narrowing's width reads), short of a held lookup.
+// Long enough for every wait of a launch (the narrowing's width reads).
 const LAUNCH_MS = 1000
 
 const AB12: SideRecord = { ticketId: 'x-ab12', paneId: 'p2', paneTerminalId: 't2', agentName: 'tp-x-ab12' }
@@ -78,8 +77,6 @@ const FILES: Record<string, string> = {
 type World = {
   time: MockClock
   herdr: HerdrWorld
-  // While set, the run lookup answers only once the clock has moved this far.
-  lookupHoldMs: number
   // How `$.ui.open` answers: placed, not placed, or refused.
   openAnswer: 'placed' | 'unplaced' | 'refused'
   // Whether a close of the pane is refused beneath the plugin.
@@ -87,9 +84,9 @@ type World = {
   // The ids of the panes the engine lists as open (`$.ui.panes()`): added by an open that is not
   // refused, dropped by a close that is not.
   openPanes: Set<string>
-  // Every command run, each in short (herdr-world's steps, `lookup <id>` for the run lookup, and
-  // the argv joined for anything else), every path stat'd, each `$.ui.open` argument, each toast,
-  // each pane close that reached the surface (refused or not), and each `paneTicket` written.
+  // Every command run, each in short (herdr-world's steps, and the argv joined for anything
+  // else), every path stat'd, each `$.ui.open` argument, each toast, each pane close that reached
+  // the surface (refused or not), and each `paneTicket` written.
   runs: string[]
   stats: string[]
   opens: PaneOpenArgs[]
@@ -109,7 +106,6 @@ function written(exitCode: number, stdout: string, stderr = ''): ProcessRunResul
 function world(on: On, env: Record<string, string>, store: Record<string, unknown> = {}, herdr: WorldInit = MAIN_ONLY): World {
   const w = {
     herdr: new HerdrWorld(herdr),
-    lookupHoldMs: 0,
     openAnswer: 'placed',
     isCloseRefused: false,
     openPanes: new Set<string>(),
@@ -149,18 +145,13 @@ function world(on: On, env: Record<string, string>, store: Record<string, unknow
   on('process.run', async ($, e) => {
     const herdrAnswer = w.herdr.run(e.argv, e.init)
     // The step is noted before the answer, so a call that rejects is seen too.
-    const [command, ...args] = e.argv
+    const [command] = e.argv
     const isHerdr = command === 'hc' || command === 'herdr-app' || command === '/usr/bin/uuidgen'
     // The focus bookkeeping around a split is left out, as `steps()` leaves it out.
     const step = isHerdr ? w.herdr.lastStep() : undefined
     if (step !== undefined) w.runs.push(step)
     const answered = await herdrAnswer
     if (answered !== undefined) return { value: answered }
-    if (command === 'run-tickets-status' && args[0] === '--find-ticket') {
-      w.runs.push(`lookup ${args[1]}`)
-      if (w.lookupHoldMs > 0) await w.time.sleep(w.lookupHoldMs)
-      return { value: written(1, '') } // in no running run
-    }
     w.runs.push(e.argv.join(' '))
     return { value: written(127, '', `${command}: command not found`) }
   })
@@ -239,8 +230,19 @@ async function texts(ui: Pane): Promise<string[]> {
   return (await ui.findAll({ type: 'Text' })).map(t => t.text)
 }
 
-function lookups(w: World): string[] {
-  return w.runs.filter(step => step.startsWith('lookup '))
+// Holds the write of the side-pane record until the function it returns is called: an open in
+// flight, held near the end of its launch. Called before world(), so it is ahead of the world's
+// own `store.set` hooks.
+function holdRecord(on: On): () => void {
+  let release = () => {}
+  const held = new Promise<void>(resolve => {
+    release = resolve
+  })
+  on('store.set', {}, async ($, e, next) => {
+    if (e.key === KEY) await held
+    return next(e)
+  })
+  return () => release()
 }
 
 const PANE_OPEN = (id: string) => ({ id: PANE_ID, title: id, focus: true, closeOnEscape: true })
@@ -256,39 +258,35 @@ test('AC: available({}) resolves true', WITH_CALLER, async ($, on) => {
 
 // ---------- a main session in Herdr ----------
 
-test('AC: with no side pane, a main session in Herdr launches the ticket, then looks up its run activity', WITH_CALLER, async ($, on) => {
+test('AC: with no side pane, a main session in Herdr launches the ticket', WITH_CALLER, async ($, on) => {
   const w = world(on, MAIN_ENV)
   await openInHerdr($, w, 'x-ab12')
   // The window shows this session's terminal, so it is in Herdr; no agent is named for the ticket.
   expect(w.runs.slice(0, 6)).toEqual(['app ls', LIST_AB12, 'uuidgen', 'app ls', 'app pane.split p1 right', `hc label t2 ${AGENT_LABEL}=tp-x-ab12`])
-  // The lookup comes once the side pane is placed (its start read), then readSide's looks.
-  const at = w.runs.indexOf('lookup x-ab12')
-  expect(w.runs.slice(at - 2)).toEqual(['hc wait t2', 'hc get t2', 'lookup x-ab12', 'app ls', 'hc get t2'])
-  expect(lookups(w)).toEqual(['lookup x-ab12'])
+  // The open ends once the side pane is placed (its start read).
+  expect(w.runs.slice(-2)).toEqual(['hc wait t2', 'hc get t2'])
   expect(w.stored.get(KEY)).toEqual({ ...AB12 })
   expect(w.opens).toEqual([])
   expect(w.toasts).toEqual([])
 })
 
-test('AC: a click that focuses the side agent already on the ticket looks up its run activity', WITH_CALLER, async ($, on) => {
+test('AC: a click on the ticket the side agent is already on focuses that agent', WITH_CALLER, async ($, on) => {
   const w = world(on, MAIN_ENV, { [KEY]: AB12 }, withSide('tp-x-ab12', 'working'))
   await openInHerdr($, w, 'x-ab12')
-  expect(w.runs).toContain('app agent.focus t2')
-  expect(w.runs.indexOf('lookup x-ab12')).toBeGreaterThan(w.runs.indexOf('app agent.focus t2'))
+  expect(w.runs.at(-1)).toBe('app agent.focus t2')
   expect(w.runs.filter(step => step.startsWith('app pane.split'))).toEqual([])
   expect(w.opens).toEqual([])
   expect(w.toasts).toEqual([])
 })
 
-test('D15: a side agent that started on a question still gets its run activity looked up, and says it waits', WITH_CALLER, async ($, on) => {
+test('D15: a side agent that started on a question says it waits', WITH_CALLER, async ($, on) => {
   const w = world(on, MAIN_ENV, {}, { ...MAIN_ONLY, starts: ['blocked'] })
   await openInHerdr($, w, 'x-ab12')
-  expect(lookups(w)).toEqual(['lookup x-ab12'])
   expect(w.toasts).toEqual(['x-ab12 needs an answer in the side pane'])
   expect(w.opens).toEqual([])
 })
 
-test('AC: a click that focuses an agent for the ticket outside our record looks up no run activity (E11)', WITH_CALLER, async ($, on) => {
+test('AC: a click focuses an agent for the ticket outside our record (E11)', WITH_CALLER, async ($, on) => {
   const w = world(on, MAIN_ENV, {}, {
     terminals: { t1: {}, t7: { status: 'idle', labels: { [AGENT_LABEL]: 'tp-x-ab12' } } },
     panes: { p1: 't1', p7: 't7' },
@@ -300,10 +298,9 @@ test('AC: a click that focuses an agent for the ticket outside our record looks 
   expect(w.toasts).toEqual([])
 })
 
-test('AC: a click the switch declines looks up no run activity and shows only the decline (D3)', WITH_CALLER, async ($, on) => {
+test('AC: a click the switch declines shows only the decline (D3)', WITH_CALLER, async ($, on) => {
   const w = world(on, MAIN_ENV, { [KEY]: CD34 }, withSide('tp-x-cd34', 'working'))
   await openInHerdr($, w, 'x-ab12')
-  expect(lookups(w)).toEqual([])
   expect(w.runs.filter(step => /^(app pane\.split|app pane\.close|hc label|hc keys)/.test(step))).toEqual([])
   expect(w.toasts).toEqual(['x-cd34 is still working; click again to switch anyway'])
   expect(w.opens).toEqual([])
@@ -331,13 +328,14 @@ for (const [label, herdr] of [
 
 // ---------- the lock ----------
 
-test('AC: a click while an open runs, its run lookup included, toasts still opening at once and calls nothing (E10)', WITH_CALLER, async ($, on) => {
+test('AC: a click while an open runs toasts still opening at once and calls nothing (E10)', WITH_CALLER, async ($, on) => {
+  const release = holdRecord(on)
   const w = world(on, MAIN_ENV)
-  w.lookupHoldMs = 5000
   const first = open($, 'x-ab12')
   await w.time.advance(LAUNCH_MS)
-  // The first open is in syncActivity, held at its run lookup.
-  expect(lookups(w)).toEqual(['lookup x-ab12'])
+  // The first open is in its launch, held at the write of its record.
+  expect(w.runs.at(-1)).toBe('hc get t2')
+  expect(w.stored.has(KEY)).toBe(false)
   const runs = w.runs.length
   const stats = w.stats.length
   await open($, 'x-cd34')
@@ -345,29 +343,30 @@ test('AC: a click while an open runs, its run lookup included, toasts still open
   expect(w.runs).toHaveLength(runs)
   expect(w.stats).toHaveLength(stats)
   expect(w.opens).toEqual([])
-  await w.time.advance(5000)
+  release()
   await first
   // The first open had nothing to say, and the lock is free again: a click on the ticket shown
   // focuses its agent.
   expect(w.toasts).toEqual(['still opening x-ab12'])
-  w.lookupHoldMs = 0
   await openInHerdr($, w, 'x-ab12')
   expect(w.runs).toContain('app agent.focus t2')
-  expect(lookups(w)).toEqual(['lookup x-ab12', 'lookup x-ab12'])
   expect(w.toasts).toEqual(['still opening x-ab12'])
 })
 
 test('a click while an open runs keeps the messages that open has collected', WITH_CALLER, async ($, on) => {
-  const w = world(on, MAIN_ENV, {}, { ...MAIN_ONLY, starts: ['blocked'] })
-  w.lookupHoldMs = 5000
+  const release = holdRecord(on)
+  // The recorded conversation does not start (E13): the open says so, then starts a new one and
+  // is held at the write of its record.
+  const w = world(on, MAIN_ENV, { [`session:${DIR}:x-ab12`]: { sessionId: 'S1', cwd: '/repo' } }, { ...MAIN_ONLY, starts: ['exits'] })
   const first = open($, 'x-ab12')
-  await w.time.advance(LAUNCH_MS)
-  expect(lookups(w)).toEqual(['lookup x-ab12'])
+  await w.time.advance(2 * LAUNCH_MS)
+  expect(w.runs.filter(step => step.startsWith('app pane.split'))).toHaveLength(2)
+  expect(w.stored.has(KEY)).toBe(false)
   await open($, 'x-cd34')
   expect(w.toasts).toEqual(['still opening x-ab12'])
-  await w.time.advance(5000)
+  release()
   await first
-  expect(w.toasts).toEqual(['still opening x-ab12', 'x-ab12 needs an answer in the side pane'])
+  expect(w.toasts).toEqual(['still opening x-ab12', 'x-ab12: earlier conversation not found; started a new one'])
 })
 
 test('a click while a read-only open waits on its pane toasts still opening and opens nothing', WITH_CALLER, async ($, on) => {
@@ -539,7 +538,6 @@ test('AC: a side pane that fails toasts what failed and opens the read-only pane
   await openInHerdr($, w, 'x-ab12')
   expect(w.toasts).toEqual(['no side pane for x-ab12: pane split: herdr-app could not split (faked)'])
   expect(w.opens).toStrictEqual([PANE_OPEN('x-ab12')])
-  expect(lookups(w)).toEqual([])
   expect(w.stored.get(KEY)).toBeUndefined()
   expect(await texts(await mountPane($))).toContain('Widen the widget')
 })
@@ -549,7 +547,6 @@ test('D13: a side pane whose Claude ends at once is closed, and the toast says i
   await openInHerdr($, w, 'x-ab12')
   expect(w.toasts).toEqual(['no side pane for x-ab12: agent start: claude exited (status 1)'])
   expect(w.opens).toStrictEqual([PANE_OPEN('x-ab12')])
-  expect(lookups(w)).toEqual([])
   expect([...w.herdr.panes.keys()]).toEqual(['p1'])
   expect(w.stored.get(KEY)).toBeUndefined()
 })

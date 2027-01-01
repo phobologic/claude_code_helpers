@@ -1,13 +1,11 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, On, UiOpenResult } from 'claude-code'
 
-import { syncActivity } from './activity'
 import { isShown } from './herdr'
 import { beginNotices, flushNotices, notify } from './notify'
 import { role } from './role'
 import type { Role } from './role'
 import { openSidePane } from './route'
-import type { OpenResult } from './route'
 import { isTicket } from './tickets'
 import { TicketView, readTicket } from './view'
 
@@ -17,9 +15,8 @@ import { TicketView, readTicket } from './view'
 // - One open runs at a time (E10): a call while one runs toasts `still opening <id>` and does
 //   nothing else.
 // - The id must be a ticket (R1, E17), or the call toasts `not a ticket: <id>`.
-// - A main session in Herdr (R4) opens the ticket's side pane (route.ts) and, once that shows the
-//   ticket, its run activity (activity.ts). When the side pane fails, the toast names what failed
-//   and the read-only pane opens instead (D13).
+// - A main session in Herdr (R4) opens the ticket's side pane (route.ts). When the side pane
+//   fails, the toast names what failed and the read-only pane opens instead (D13).
 // - A side session (D12) or a session not in Herdr (D9) opens the read-only pane: the ticket drawn
 //   from its file with everything shown, no agent, closed with Esc. A session in a Herdr terminal
 //   that no open herdr-app window shows counts as not in Herdr.
@@ -73,19 +70,15 @@ async function openPane($: EngineInterface, id: string): Promise<void> {
   if (!opened.isPlaced) notify($, `${id}: no room to show the ticket pane`)
 }
 
-// Opens ticket `id`'s side pane and, for a side pane that now shows it (opened or focused, not one
-// left on another ticket or an agent outside our record), its run activity. False when the side
-// pane failed: the toast names what failed (D13), and the caller opens the read-only pane.
-// syncActivity never throws; it toasts its own failures (D17).
+// Opens ticket `id`'s side pane. False when the side pane failed: the toast names what failed
+// (D13), and the caller opens the read-only pane.
 async function openSide($: EngineInterface, id: string): Promise<boolean> {
-  let opened: OpenResult
   try {
-    opened = await openSidePane($, id)
+    await openSidePane($, id)
   } catch (error) {
     notify($, `no side pane for ${id}: ${whatFailed(error)}`)
     return false
   }
-  if (opened.kind === 'opened' || opened.kind === 'focused-own') await syncActivity($, id)
   return true
 }
 

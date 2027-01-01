@@ -8,11 +8,6 @@
   },
   "plugins": [
     {
-      "name": "workflow-monitor",
-      "source": "./workflow-monitor",
-      "description": "A live pane of workflow agents with their start times, and the ticket state of the repo's /run-tickets run"
-    },
-    {
       "name": "ticket-panes",
       "source": "./ticket-panes",
       "description": "Clickable tk tickets: a button row under replies that mention them opens a Claude agent for the ticket in a herdr side pane, or a read-only ticket pane"

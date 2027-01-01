@@ -1,23 +1,22 @@
 # Claude Code Dotfiles
 
-Personal Claude Code dotfiles — global skills, code review filed as tickets, a workflow-driven
-ticket runner, language plugins, tool rules, and working style rules for `~/.claude/`.
+Personal Claude Code dotfiles — global skills, a ticket format built for parallel
+agents, code review filed as tickets, language plugins, tool rules, and working style rules for `~/.claude/`.
 
 ## What's Here
 
 | Directory / File | Purpose |
 |-----------------|---------|
-| `skills/` | Global skills: `/spec`, `/run-tickets`, `/run-status`, `/analyze-runs`, `/wrap-epic`, `/review`, `/design-sprint`, `/playwright-explore`, `/epic-tree`, `/ticket-triage`, `/setup-python-project`, `/setup-js-project`, `/setup-go-project`, `/use-railway`, `/use-sqlalchemy`, `/load-shared-rule`, `/pdf-read` |
-| `workflows/` | Saved Claude Code workflow scripts: `run-tickets` (launched by `/run-tickets`) |
-| `agents/` | Sub-agents: spec-critic (plan review for `/spec`), run-tickets workflow (ticket-implementer, ticket-verifier, ticket-reviewer), and design-sprint (design-designer, design-evaluator) |
+| `skills/` | Global skills: `/spec`, `/orchestrate`, `/review`, `/design-sprint`, `/playwright-explore`, `/epic-tree`, `/ticket-triage`, `/setup-python-project`, `/setup-js-project`, `/setup-go-project`, `/use-railway`, `/use-sqlalchemy`, `/load-shared-rule`, `/pdf-read` |
+| `agents/` | Sub-agents for `/design-sprint` (design-designer, design-evaluator) |
 | `languages/` | Per-language Claude Code plugins (Go, Python, JS/SvelteKit) — auto-formatting hooks + coding rules |
 | `plugins/` | General-purpose Claude Code plugins — workflow automation and tool integrations |
-| `mods/` | Claude Code mods (`workflow-monitor`, `ticket-panes`, `worktree-snapshots`, `project-nudge`, `clockwork-owl`): hooks modules that change Claude Code's own interface or behaviour, installed from their own marketplace by `install.sh`. See [`mods/README.md`](mods/README.md) |
+| `mods/` | Claude Code mods (`ticket-panes`, `worktree-snapshots`, `project-nudge`, `clockwork-owl`): hooks modules that change Claude Code's own interface or behaviour, installed from their own marketplace by `install.sh`. See [`mods/README.md`](mods/README.md) |
 | `optional_rules/` | Shared opt-in rules, wired into a project with `/load-shared-rule` |
 | `tools/` | Per-tool rule files (Railway, SQLAlchemy) — loaded via `.claude/rules/` symlinks |
-| `bin/` | Utility scripts: tk plugins (`tk-show-multi`, `tk-epic-status`, `tk-triage`, `tk-set`, `tk-backlog`) and `git-auto-commit.sh` |
-| `tests/` | Dependency-free tests for the `run-tickets-engine` workflow script (run in Node with fake agents), `bin/run-tickets-plan`, `bin/run-tickets-setup` and `bin/run-tickets-finish`, `bin/run-tickets-gates`, `bin/wrap-epic-plan`, and `bin/pdf-read` (on small PDFs the test writes; needs poppler and swift) |
-| `CLAUDE.dev.md` | Global rules for development machines (testing, tk, living document), loaded as `~/.claude/rules/dev.md` |
+| `bin/` | Utility scripts: tk plugins (`tk-lanes`, `tk-show-multi`, `tk-epic-status`, `tk-triage`, `tk-set`, `tk-backlog`) and `git-auto-commit.sh` |
+| `tests/` | Dependency-free tests for `bin/tk-lanes` (on throwaway ticket folders) and `bin/pdf-read` (on small PDFs the test writes; needs poppler and swift) |
+| `CLAUDE.dev.md` | Global rules for development machines (testing, working beside other agents, tk, living document), loaded as `~/.claude/rules/dev.md` |
 | `install.sh` | Links the chosen toolkit (`base` or `dev`) into `~/.claude/` and `~/.local/bin/`, and registers the mods |
 | `Makefile` | `make install`, `make update`, `make test` |
 
@@ -56,7 +55,6 @@ elsewhere are left alone.
   (`~/.claude/skills` is a real directory, so Claude Code's synced account skills
   under `skills/synced` stay out of the repo)
 - `~/.claude/agents/` → `agents/`
-- `~/.claude/workflows/` → `workflows/` *(saved workflow scripts, runnable as `/<name>`)*
 - `~/.claude/optional_rules/` → `optional_rules/` *(opt-in rules for `/load-shared-rule`)*
 - `~/.claude/rules/go.md` → `languages/go/rules/CLAUDE.md` *(path-scoped to `*.go` files)*
 - `~/.claude/rules/python.md` → `languages/python/rules/CLAUDE.md` *(path-scoped to `*.py` files)*
@@ -67,8 +65,7 @@ elsewhere are left alone.
 - `~/.local/bin/tk-set` → `bin/tk-set` *(tk plugin)*
 - `~/.local/bin/tk-backlog` → `bin/tk-backlog` *(tk plugin: the repo's standing backlog epic, and duplicate search)*
 - every other `bin/` script into `~/.local/bin/` the same way
-- the `workflow-monitor` and `ticket-panes` mods at user scope (a switch to `base`
-  uninstalls them)
+- the `ticket-panes` mod at user scope (a switch to `base` uninstalls it)
 - `.tickets/` in `~/.config/git/ignore`, so ticket files are never accidentally
   committed (a switch to `base` leaves the line)
 
@@ -91,14 +88,12 @@ Skills are invoked with `/skill-name` in Claude Code. After `make install` with 
 
 | Skill | Description |
 |-------|-------------|
-| `/spec [idea]` | Turn a rough idea into a phased plan with EARS ACs, adversarial review, and `tk` tickets. Reads the code and design docs first, then asks every product decision with a recommendation |
-| `/run-tickets <epic-id> \| <id> [id ...] [--resume]` | **Experimental.** The ticket runner: scheduling lives in `workflows/run-tickets-engine.js`, not an LLM team lead. Takes a spec'd epic, a batch of review findings, or a few backlog tickets, with AC verification only for tickets that have acceptance criteria. Asks you about decision-shaped tickets before dispatch, keeps tickets that share a file from running at once, and gates every merge on lint, types and tests. A gate can be scoped to the paths it covers, so a merge runs it only when it changes a file under them; the final integration check runs every gate. Watch with `/workflows`. Pre-existing medium and low findings go to the repo's backlog epic, so the epic can finish. Helpers: `bin/run-tickets-plan`, `bin/run-tickets-setup`, `bin/run-tickets-finish`, `bin/run-tickets-gates` (picks the gates a merge runs from the paths it changes), `bin/wrap-epic-plan`, `bin/worktree-reset`, `bin/tk-backlog`, `bin/review-scratch` (a throwaway copy of a branch for mutation testing) |
-| `/run-status [run-id]` | Ticket-by-ticket snapshot of a `/run-tickets` run, running or finished, with per-step timing (`bin/run-tickets-status`; `--list` for recent runs) |
-| `/review [level] [target]` | Claude Code's `/code-review`, with every finding filed as a `tk` ticket for `/run-tickets` |
+| `/spec [idea]` | Turn a rough idea into a `tk` epic of tickets cut to be built in parallel. Reads the code and design docs first, asks each product decision one at a time with a recommendation, and writes tickets in the format in `tk.md` |
+| `/orchestrate <epic-id> \| <id> [id ...]` | Build tickets in parallel: one agent per ticket in its own worktree (Herdr panes where available, else subagents), with the session as lead. It picks what can run side by side with `tk lanes`, checks and merges each ticket, then runs the full suite and `/code-review` once on the whole batch. Never pushes |
+| `/review [level] [target]` | Claude Code's `/code-review`, with every finding filed as a `tk` ticket for `/orchestrate` |
 | `/design-sprint [--scan] [-- guidance]` | Multi-agent GAN-style design sprint producing a frontend spec |
 | `/playwright-explore <url> [scenario:<name>] [roles:…] [time:…] [-- scenario]` | Spawn simulated users to explore a running app and file `tk` tickets |
 | `/epic-tree [--all] [epic-id ...]` | Show a tree of epics with open/closed ticket counts per level |
-| `/wrap-epic [epic-id]` | Ship a finished `/run-tickets` batch: merge, prune worktrees, move non-blocking findings to the backlog epic, close epic, report what's left |
 | `/setup-python-project [name]` | Scaffold a new Python project with uv, ruff, pytest, and GitHub Actions CI |
 | `/setup-js-project [name]` | Scaffold a new SvelteKit project with Biome, Prettier, Vitest, and GitHub Actions CI |
 | `/setup-go-project [name]` | Scaffold a new Go project with Makefile, golangci-lint, GitHub Actions CI, and two-layer git hooks |
@@ -116,74 +111,76 @@ usage:
 **Feature kickoff** — turn an idea into running code:
 
 ```
-/spec "your idea"  →  /run-tickets <epic-id>  →  /review <branch>  →  /wrap-epic
+/spec "your idea"  →  /orchestrate <epic-id>  →  git push
 ```
 
 **Backlog grooming** — work down the open ticket list:
 
 ```
-/epic-tree  →  /ticket-triage  →  /run-tickets <ids…>  →  /wrap-epic
+/epic-tree  →  /ticket-triage  →  /orchestrate <ids…>
 ```
 
 **Post-review cleanup** — act on review findings:
 
 ```
-/review  →  /run-tickets <review-epic-id>  →  /wrap-epic
+/review  →  /orchestrate <review-epic-id>
 ```
-
-`/review` files its findings as tickets under a new `tk` epic, which
-`/run-tickets` can consume directly.
 
 **Build + validate + fix** — after a feature lands, poke it with simulated users:
 
 ```
-/run-tickets  →  /playwright-explore  →  /ticket-triage  →  /run-tickets  →  /wrap-epic
+/orchestrate  →  /playwright-explore  →  /ticket-triage  →  /orchestrate
 ```
 
-## Spec to Merge
+## Tickets Built for Parallel Agents
 
-`/spec` and `/run-tickets` form the spec-to-execution pipeline:
+There is no ticket engine here. An earlier one (a workflow script with separate
+implementer, verifier and reviewer agents per ticket) was retired once a lead
+session handing tickets to agents did the same job with far less machinery; it is
+at the `run-tickets-final` tag. What is left is the part that makes parallel work
+go well: how a ticket is written.
+
+The format is in [`tk.md`](tk.md). Each ticket says:
+
+- **Owns / Touches**: the files it creates or reworks, and the shared files it only
+  adds a line to. Two tickets that own the same file never run at once; any number
+  may touch one.
+- **Produces / Consumes**: the contracts between tickets. A dependency exists only
+  where one ticket consumes what another produces.
+- **Acceptance criteria**, a **Check** (the command to run and what to look at in
+  the running product), and what is **out of scope**.
+
+`tk lanes [epic]` reads those lines and prints which open tickets can run side by
+side now, which are held behind another on a file, which wait on a dependency,
+which need the owner (`decision`, `needs-human`), and which lack the format.
 
 ```
 /spec "your idea"
-   │
-   ├─ Reads the relevant code and design docs
-   ├─ Asks every product decision, each with a recommendation
-   ├─ Drafts phased plan (opening with its decisions) with EARS acceptance criteria
-   ├─ Runs adversarial review via spec-critic agent
-   ├─ Presents approved plan for your sign-off
-   └─ Creates tk epics + tickets with dependency wiring
+   ├─ Reads the code and design docs
+   ├─ Asks each product decision, one at a time, with a recommendation
+   ├─ Cuts the work: a seam ticket first, then slices that own separate files
+   ├─ Has a fresh subagent attack the plan, then asks for your sign-off
+   └─ Creates one tk epic and its tickets; deps only from Produces / Consumes
          │
-/run-tickets <epic-id>
-   │
-   ├─ Plans the ticket graph and asks you about decision-shaped tickets
-   ├─ Sets up an integration branch and a pool of worktree slots
-   ├─ Runs the run-tickets-engine workflow; for each ticket, fresh agents:
-   │     ticket-implementer → ticket-verifier (when it has ACs) → ticket-reviewer
-   ├─ Merges passing tickets one at a time, each merge gated on lint, types and tests
-   └─ Records outcomes in tk, files findings, removes worktrees and merged branches
-         │
-/wrap-epic   (merge to main, move non-blocking findings to the backlog, close the epic)
+/orchestrate <epic-id>
+   ├─ tk lanes: picks what runs side by side; asks you the open decisions
+   ├─ One agent per ticket, each in its own worktree and branch
+   ├─ Each agent reports DONE / SEEN / NOT CHECKED / DIFFERS / SHARED
+   ├─ The lead reads each diff, merges one ticket at a time, starts what that unblocked
+   └─ Once per batch: the full suite, /code-review on the whole change, a run of
+      the product. Then a report of what is merged and what nobody checked
 ```
 
-`/run-tickets` also takes a list of ticket IDs, so the same command covers a spec'd
-epic, a batch of `/review` findings, or a few backlog tickets. Watch a run with
-`/workflows` or `/run-status`. The details are in `skills/run-tickets/SKILL.md` and
-this repo's `CLAUDE.md`.
-
-| Agent | Role | Model |
-|-------|------|-------|
-| **spec-critic** | Adversarial plan review (used by `/spec` before you see the plan) | sonnet |
-| **ticket-implementer** | Implements one ticket, or one rework round, in its worktree slot | opus |
-| **ticket-verifier** | Binary check of each acceptance criterion, backed by quoted code and tests | sonnet |
-| **ticket-reviewer** | Adversarial diff review; files out-of-scope findings as `tk` tickets | opus |
+The rules every dev session follows around this (work in a worktree, merge the
+base in first, remove finished branches, say what was not checked) are in
+`CLAUDE.dev.md`.
 
 ## Review Skills
 
 ### `/review` — /code-review, Filed as Tickets
 
 Runs Claude Code's built-in `/code-review`, then files each finding as a `tk`
-ticket under a new review epic, ready for `/run-tickets`. It takes the same level
+ticket under a new review epic, ready for `/orchestrate`. It takes the same level
 and target as `/code-review`:
 
 ```bash
@@ -198,13 +195,13 @@ Filing:
 
 - Findings that one fix would cover become one ticket listing every location.
 - Each ticket gets a priority (0-3) judged from the reported failure scenario,
-  and acceptance criteria, so `/run-tickets` can verify the fix.
+  and acceptance criteria, so the fix can be checked.
 - A finding an open ticket already covers becomes a note on that ticket
   (`tk backlog find` first).
 - Pre-existing medium and low findings in a diff review go to the repo's backlog
   epic, so the review epic holds only what the change should fix.
 - A finding whose right fix is the owner's choice is tagged `decision`, and
-  `/run-tickets` asks about it before any agent works on it.
+  `/orchestrate` asks about it before any agent works on it.
 
 `/review` doesn't take `ultra`, `--fix` or `--comment`; run `/code-review` for
 those. It replaced `/multi-review` (four specialist reviewer agents), which found
@@ -218,7 +215,12 @@ Tickets are markdown files stored in `.tickets/` (local-only, gitignored).
 
 ### tk Plugins
 
-`install.sh` installs two tk plugins into `~/.local/bin/`:
+`install.sh` installs these tk plugins into `~/.local/bin/`:
+
+**`tk lanes [epic-id ...] [--json]`**: which open tickets can run side by side now,
+from the Owns and Touches lines of the ticket format: ready tickets that collide on
+no file, tickets held behind another on a file, tickets waiting on a dependency,
+tickets that need the owner, and tickets that lack the format.
 
 **`tk show-multi <id> [id2 ...]`** — show multiple tickets at once, separated by `---`.
 Handy for loading several tickets' context in one call.
@@ -284,7 +286,7 @@ Round 3: three designers detail (spacing, type, color, states)
 Scoring weights: Design Quality 35% · Originality 30% · Functionality 25% · Craft 10%
 
 Output is a markdown spec at `docs/design-spec.md` (or `--output` path) ready to hand
-to `/spec`, which turns it into tickets for `/run-tickets`.
+to `/spec`, which turns it into tickets for `/orchestrate`.
 
 ## Playwright Explore
 
@@ -402,9 +404,8 @@ for team agents. The plugin includes a `PreToolUse` hook (`agent-worktree-guard.
 that pre-created the worktree at `.worktrees/<agent-name>` before the agent spawned.
 The hook gates on the `Agent` call carrying **both** `isolation: "worktree"` and a
 non-empty `team_name`. Since `team_name` was removed from the tool, that gate never
-matches and the hook is a no-op on every spawn. `/run-tickets` does not depend on it —
-`bin/run-tickets-setup` pre-creates every worktree explicitly with `worktree-init` — but
-the hook needs a new trigger condition (or removal) before it does anything again.
+matches and the hook is a no-op on every spawn. `/orchestrate` does not depend on it:
+the lead creates every worktree explicitly with `worktree-init`. The hook needs a new trigger condition (or removal) before it does anything again.
 
 **Safety net:** the `SessionStart` hook retroactively symlinks `.worktreelinks` entries in worktrees created before the plugin was installed.
 

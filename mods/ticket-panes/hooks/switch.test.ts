@@ -25,21 +25,14 @@ const EXIT_KEYS = ['/', 'e', 'x', 'i', 't', 'enter']
 
 const RECORD: SideRecord = { ticketId: 'x-ab12', paneId: 'p2', paneTerminalId: 't2', agentName: 'tp-x-ab12' }
 const SIDE: Side = { ...RECORD, sideAgentLive: true }
-const WITH_ACTIVITY: Side = { ...SIDE, activityPaneId: 'p3', activityTerminalId: 't3', activityTicketId: 'x-ab12' }
 
 const BOOM: Failure = { kind: 'server', message: 'hc failed (faked)' }
 
-// What a faked call does instead of going to the world: answers this, or rejects with it.
-type Instead = ProcessRunResult | { rejects: unknown }
 type Fake = {
   // The side agent's status; `none` for a live Claude that reports none, `missing` for no
   // terminal t2 at all.
   status?: Status | 'none' | 'missing'
-  // An activity pane p3 showing t3 (`ours`), or p3 showing another terminal (`other`).
-  activity?: 'ours' | 'other'
   world?: Omit<WorldInit, 'terminals' | 'panes'>
-  // Calls answered otherwise, by the start of their argv joined with spaces (`herdr-app ls`).
-  instead?: Record<string, Instead>
 }
 
 function written(exitCode: number, stdout: string, stderr: string): ProcessRunResult {
@@ -58,14 +51,6 @@ function fake(given: Fake = {}) {
   const terminals: Record<string, FakeTerminal> = { [MAIN]: { argv: ['claude'] } }
   const panes: Record<string, string> = { p1: MAIN, p2: 't2' }
   if (status !== 'missing') terminals.t2 = agent('tp-x-ab12', status === 'none' ? undefined : status)
-  if (given.activity === 'ours') {
-    terminals.t3 = { argv: ['run-tickets-status'] }
-    panes.p3 = 't3'
-  }
-  if (given.activity === 'other') {
-    terminals.t8 = { argv: ['run-tickets-status'] }
-    panes.p3 = 't8'
-  }
   const world = new HerdrWorld({ ...given.world, terminals, panes })
   const seen = { toasts: [] as string[], writes: [] as string[], sleeps: [] as number[] }
   const clock = { now: 0 }
@@ -73,14 +58,6 @@ function fake(given: Fake = {}) {
 
   const run = async (argv: readonly string[], init?: ProcessRunInit): Promise<ProcessRunResult> => {
     if (init?.timeoutMs === undefined) throw new Error(`${argv.join(' ')}: no timeout given`)
-    const key = Object.keys(given.instead ?? {}).find(start => argv.join(' ').startsWith(start))
-    if (key !== undefined) {
-      world.runs.push([...argv])
-      world.timeouts.push(init.timeoutMs)
-      const instead = given.instead?.[key] as Instead
-      if ('rejects' in instead) throw instead.rejects
-      return instead
-    }
     return (await world.run(argv, init)) ?? written(127, '', `${argv[0]}: not faked`)
   }
 
@@ -386,79 +363,4 @@ test('a confirmation counts only for the side agent its toast named', async () =
   f.clock.now = 6_000
   expect((await decideSwitch(f.$, later, 'x-cd34')).kind).toBe('opened')
   expect(f.world.panes.has('p5')).toBe(false)
-})
-
-// ---------- the activity pane ----------
-
-test('AC: E4: an activity pane that is ours closes before the side agent is exited, and only then the ticket launches', async () => {
-  const f = fake({ activity: 'ours' })
-  expect(await decideSwitch(f.$, WITH_ACTIVITY, 'x-cd34')).toStrictEqual({ kind: 'opened', paneId: 'p4' })
-  expect(steps(f)).toEqual(['hc get t2', 'app ls', 'app pane.close p3', ...IDLE_EXIT, ...launchSteps(4)])
-  // The look and the close each get Herdr's 10 s.
-  expect(f.world.timeouts.slice(1, 3)).toEqual([10_000, 10_000])
-  expect([...f.world.panes.keys()]).toEqual(['p1', 'p4'])
-  expect(f.world.terminals.get('t3')?.state).toBe('finished')
-  // The fresh side pane's record has no activity part.
-  expect(f.store.get(KEY)).toStrictEqual(cd34Record(4))
-  // On a second click past a busy agent too.
-  const busy = fake({ status: 'working', activity: 'ours' })
-  await decideSwitch(busy.$, WITH_ACTIVITY, 'x-cd34')
-  expect(busy.world.panes.get('p3')).toBe('t3')
-  await decideSwitch(busy.$, WITH_ACTIVITY, 'x-cd34')
-  expect(steps(busy).slice(0, 5)).toEqual(['hc get t2', 'hc get t2', 'app ls', 'app pane.close p3', 'hc get t2'])
-})
-
-test('an activity pane that is not ours is left open and the switch goes on', async () => {
-  const cases: [string, Fake][] = [
-    ['another terminal', { activity: 'other' }],
-    // The window shows no pane p3.
-    ['gone', {}],
-  ]
-  for (const [label, given] of cases) {
-    const f = fake(given)
-    expect((await decideSwitch(f.$, WITH_ACTIVITY, 'x-cd34')).kind, label).toBe('opened')
-    expect(steps(f).slice(0, 3), label).toEqual(['hc get t2', 'app ls', 'hc get t2'])
-    expect(steps(f), label).not.toContain('app pane.close p3')
-    expect(f.world.panes.has('p2'), label).toBe(false)
-  }
-  const other = fake({ activity: 'other' })
-  await decideSwitch(other.$, WITH_ACTIVITY, 'x-cd34')
-  expect(other.world.panes.get('p3')).toBe('t8')
-})
-
-test('AC: an activity pane look the window does not answer stops the switch: nothing is closed and the record stays', async () => {
-  const cases: [string, Fake, string][] = [
-    ['refused', { activity: 'ours', world: { fails: { 'app ls': { message: 'no window (faked)' } } } }, 'no window (faked)'],
-    ['rejected', { activity: 'ours', world: { fails: { 'app ls': 'rejects' } } }, 'process.run: herdr-app ls ran past its timeout'],
-    // A failed exit status with nothing said is no answer.
-    ['exit 1', { activity: 'ours', instead: { 'herdr-app ls': written(1, '', '') } }, 'exit status 1'],
-    ['not JSON', { activity: 'ours', instead: { 'herdr-app ls': written(0, 'pane p3\n', '') } }, 'herdr-app gave no answer it could read'],
-    ['no spaces', { activity: 'ours', instead: { 'herdr-app ls': written(0, JSON.stringify({ spaces: 'sp1' }), '') } }, 'herdr-app gave no answer it could read'],
-  ]
-  const record: SideRecord = { ...RECORD, activityPaneId: 'p3', activityTerminalId: 't3', activityTicketId: 'x-ab12' }
-  for (const [label, given, reason] of cases) {
-    const f = fake(given)
-    f.store.set(KEY, record)
-    const error = await failure(decideSwitch(f.$, WITH_ACTIVITY, 'x-cd34'))
-    expect(error.step, label).toBe('herdr-app ls')
-    expect(error.message, label).toBe(`herdr-app ls: ${reason}`)
-    // The look is the last step: the side agent is not exited, and no pane closes or opens.
-    expect(steps(f), label).toEqual(['hc get t2', 'app ls'])
-    expect([...f.world.panes.keys()], label).toEqual(['p1', 'p2', 'p3'])
-    expect(f.store.get(KEY), label).toStrictEqual(record)
-    expect(f.seen.writes, label).toEqual([])
-  }
-})
-
-test('with no whole activity part nothing is looked up, and a close that fails does not stop the switch', async () => {
-  for (const side of [SIDE, { ...WITH_ACTIVITY, activityTerminalId: undefined }, { ...WITH_ACTIVITY, activityPaneId: undefined }]) {
-    const f = fake({ activity: 'ours' })
-    await decideSwitch(f.$, side, 'x-cd34')
-    expect(steps(f), JSON.stringify(side)).toEqual(['hc get t2', ...IDLE_EXIT, ...launchSteps(4)])
-  }
-  for (const failed of [{ message: 'close failed (faked)' }, 'rejects'] as Failure[]) {
-    const f = fake({ activity: 'ours', world: { fails: { 'app pane.close p3': failed } } })
-    expect(await decideSwitch(f.$, WITH_ACTIVITY, 'x-cd34'), JSON.stringify(failed)).toStrictEqual({ kind: 'opened', paneId: 'p4' })
-    expect(steps(f), JSON.stringify(failed)).toEqual(['hc get t2', 'app ls', 'app pane.close p3', ...IDLE_EXIT, ...launchSteps(4)])
-  }
 })

@@ -1,6 +1,5 @@
 import type { EngineInterface, Register } from 'claude-code'
 
-import { activityReady, registerActivity } from './activity'
 import { bandReady, registerBand } from './band'
 import { guardReady, registerGuard } from './guard'
 import { linksReady, registerLinks } from './links'
@@ -43,7 +42,6 @@ export async function runReady($: EngineInterface, known: Role): Promise<void> {
     bandReady($, known),
     sideReady($, known),
     switchReady($, known),
-    activityReady($, known),
   ])
   for (const result of results) {
     if (result.status === 'rejected') debugLog($, `ticket-panes: a ready step failed: ${String(result.reason)}`)
@@ -74,5 +72,4 @@ export const register: Register = on => {
   registerBand(on)
   registerSide(on)
   registerSwitch(on)
-  registerActivity(on)
 }

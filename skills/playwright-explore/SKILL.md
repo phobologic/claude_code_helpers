@@ -859,7 +859,7 @@ Tickets created: <T>
 
 Suggested next steps:
   tk ready                          # see what's unblocked
-  /run-tickets <epic-id>            # implement fixes
+  /orchestrate <epic-id>            # implement fixes
   tk show <id>                      # review individual tickets
 ```
 

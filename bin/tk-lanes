@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+# tk-plugin: Show which open tickets can run side by side now, which collide on a file, and what waits
+"""
+Usage:
+  tk lanes [epic-id ...] [--json]
+
+Reads the ticket format in ~/.claude/tk.md and answers, for the open tickets
+under the given epics (all open tickets without one):
+
+  Side by side now   ready tickets, no two of which own the same file
+  Hold               ready, but a ticket above owns a file it owns or touches
+  Waiting            open deps, with what each waits on
+  Needs you          tagged decision or needs-human
+  Format             tickets that lack an Owns/Touches line or acceptance criteria
+
+A ticket is ready when it is open, is not an epic, carries neither gate tag,
+and every dep is closed. Ready tickets are taken in order of priority, then of
+how many open tickets wait on them, and each goes in the first lane set where
+it collides with nothing already taken.
+
+Two tickets collide when one owns a file the other owns or touches. Two that
+only touch the same file do not: touches are small additive edits, merged by
+keeping both. A ticket in the older format (`**Files**: a, b`) owns those files.
+
+Read-only. Exit 0, or 2 when the tickets directory or an epic is not found.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+GATE_TAGS = ("decision", "needs-human")
+OWNS_RE = re.compile(r"^\s*[-*]?\s*\*\*Owns\*\*\s*:\s*(.*)$", re.IGNORECASE)
+TOUCHES_RE = re.compile(r"^\s*[-*]?\s*\*\*Touches\*\*\s*:\s*(.*)$", re.IGNORECASE)
+LEGACY_RE = re.compile(r"^\s*[-*]?\s*\*\*Files\*\*\s*:\s*(.*)$", re.IGNORECASE)
+CRITERIA_RE = re.compile(
+    r"^\s*(#+\s*acceptance criteria|\*\*acceptance criteria\*\*|acceptance criteria:)",
+    re.IGNORECASE | re.MULTILINE,
+)
+# A path: no spaces, and a slash or a dot in it. Anything else on a line is prose.
+PATH_RE = re.compile(r"^[A-Za-z0-9_.@+~-][A-Za-z0-9_./@+~*\[\]-]*$")
+NOTHING = {"none", "nothing", "n/a", "-"}
+
+
+def tickets_dir() -> Path | None:
+    """The tickets directory: $TICKETS_DIR, else the nearest .tickets above the cwd."""
+    env = os.environ.get("TICKETS_DIR")
+    if env:
+        return Path(env) if Path(env).is_dir() else None
+    for folder in (Path.cwd(), *Path.cwd().parents):
+        if (folder / ".tickets").is_dir():
+            return folder / ".tickets"
+    return None
+
+
+def paths_in(text: str) -> list[str]:
+    """The paths in one Owns, Touches or Files line.
+
+    Entries are split on commas. Each entry's first word is the path, with
+    backticks, a trailing `(note)` and a `:line` suffix dropped; an entry whose
+    first word is not path-shaped is prose and is passed over.
+    """
+    found = []
+    for entry in re.sub(r"\([^)]*\)", "", text).split(","):
+        words = entry.strip().split()
+        if not words:
+            continue
+        word = words[0].replace("`", "").rstrip(".;")
+        word = re.sub(r":\d[\d,-]*$", "", word)
+        if word.lower() in NOTHING or not PATH_RE.match(word):
+            continue
+        if "/" in word or "." in word:
+            found.append(word)
+    return found
+
+
+def parse(path: Path) -> dict | None:
+    """One ticket file as a dict, or None when it has no frontmatter."""
+    content = path.read_text(encoding="utf-8", errors="replace")
+    if not content.startswith("---"):
+        return None
+    end = content.find("\n---", 3)
+    if end < 0:
+        return None
+    ticket: dict = {"deps": [], "tags": [], "priority": 2, "status": "open", "type": "task"}
+    for line in content[3:end].splitlines():
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        value = value.strip()
+        if value.startswith("[") and value.endswith("]"):
+            ticket[key.strip()] = [v.strip() for v in value[1:-1].split(",") if v.strip()]
+        else:
+            ticket[key.strip()] = value
+    ticket.setdefault("id", path.stem)
+    try:
+        ticket["priority"] = int(ticket["priority"])
+    except (TypeError, ValueError):
+        ticket["priority"] = 99
+
+    body = content[end + 4 :]
+    title = re.search(r"^#\s+(.+)$", body, re.MULTILINE)
+    ticket["title"] = title.group(1).strip() if title else "(untitled)"
+    # The ticket's own text: notes below it quote other tickets' lines.
+    own = re.split(r"^## Notes\s*$", body, maxsplit=1, flags=re.MULTILINE)[0]
+    owns: list[str] = []
+    touches: list[str] = []
+    has_files_line = False
+    for line in own.splitlines():
+        for pattern, into in ((OWNS_RE, owns), (TOUCHES_RE, touches), (LEGACY_RE, owns)):
+            match = pattern.match(line)
+            if match:
+                has_files_line = True
+                into.extend(paths_in(match.group(1)))
+    ticket["owns"] = sorted(set(owns))
+    ticket["touches"] = sorted(set(touches) - set(owns))
+    ticket["has_files_line"] = has_files_line
+    ticket["has_criteria"] = bool(CRITERIA_RE.search(own))
+    return ticket
+
+
+def under(tickets: dict[str, dict], roots: list[str]) -> set[str]:
+    """The ids of every ticket below the given epics, at any depth."""
+    children: dict[str, list[str]] = {}
+    for ticket in tickets.values():
+        children.setdefault(ticket.get("parent", ""), []).append(ticket["id"])
+    found: set[str] = set()
+    todo = list(roots)
+    while todo:
+        for child in children.get(todo.pop(), []):
+            if child not in found:
+                found.add(child)
+                todo.append(child)
+    return found
+
+
+def collision(a: dict, b: dict) -> list[str]:
+    """The files that keep two tickets from running side by side."""
+    return sorted(
+        (set(a["owns"]) & (set(b["owns"]) | set(b["touches"])))
+        | (set(b["owns"]) & set(a["touches"]))
+    )
+
+
+def plan(tickets: dict[str, dict], scope: set[str] | None) -> dict:
+    """Sort the open tickets in scope into now, hold, waiting, needs_you and format."""
+    is_open = {tid: t["status"] != "closed" for tid, t in tickets.items()}
+    work = [
+        t
+        for t in tickets.values()
+        if is_open[t["id"]] and t["type"] != "epic" and (scope is None or t["id"] in scope)
+    ]
+    waiters = {t["id"]: 0 for t in work}
+    for ticket in tickets.values():
+        if is_open[ticket["id"]]:
+            for dep in ticket["deps"]:
+                if dep in waiters:
+                    waiters[dep] += 1
+
+    result: dict = {"now": [], "hold": [], "waiting": [], "needs_you": [], "format": []}
+    ready = []
+    for ticket in work:
+        # A dep that names no ticket file is taken as done: tk closes, it does not delete.
+        open_deps = [d for d in ticket["deps"] if is_open.get(d, False)]
+        entry = {
+            "id": ticket["id"],
+            "priority": ticket["priority"],
+            "status": ticket["status"],
+            "title": ticket["title"],
+            "owns": ticket["owns"],
+            "touches": ticket["touches"],
+            "waiters": waiters[ticket["id"]],
+        }
+        gates = [tag for tag in GATE_TAGS if tag in ticket["tags"]]
+        if gates:
+            result["needs_you"].append({**entry, "tags": gates})
+            continue
+        missing = []
+        if not ticket["has_files_line"]:
+            missing.append("no Owns or Touches line")
+        if not ticket["has_criteria"]:
+            missing.append("no acceptance criteria")
+        if missing:
+            result["format"].append({"id": ticket["id"], "title": ticket["title"], "missing": missing})
+        if open_deps:
+            result["waiting"].append({**entry, "on": sorted(open_deps)})
+        else:
+            ready.append((entry, ticket))
+
+    # In-progress tickets are already running, so they take their files first.
+    ready.sort(key=lambda pair: (pair[0]["status"] != "in_progress", pair[0]["priority"], -pair[0]["waiters"], pair[0]["id"]))
+    taken: list[dict] = []
+    for entry, ticket in ready:
+        for other in taken:
+            files = collision(ticket, other)
+            if files:
+                result["hold"].append({**entry, "behind": other["id"], "files": files})
+                break
+        else:
+            taken.append(ticket)
+            result["now"].append(entry)
+    for key in ("waiting", "needs_you"):
+        result[key].sort(key=lambda e: (e["priority"], e["id"]))
+    return result
+
+
+def line(entry: dict) -> str:
+    mark = " (in progress)" if entry["status"] == "in_progress" else ""
+    waits = f", {entry['waiters']} waiting on it" if entry["waiters"] else ""
+    return f"  {entry['id']}  P{entry['priority']}{mark}{waits}  {entry['title']}"
+
+
+def render(result: dict) -> str:
+    out = []
+    out.append(f"Side by side now ({len(result['now'])}):")
+    out.extend(line(e) for e in result["now"]) if result["now"] else out.append("  none")
+    if result["hold"]:
+        out.append(f"\nHold ({len(result['hold'])}): ready, but a ticket above has the file")
+        for entry in result["hold"]:
+            out.append(f"{line(entry)}\n      behind {entry['behind']}: {', '.join(entry['files'])}")
+    if result["waiting"]:
+        out.append(f"\nWaiting ({len(result['waiting'])}):")
+        for entry in result["waiting"]:
+            out.append(f"{line(entry)}\n      on {', '.join(entry['on'])}")
+    if result["needs_you"]:
+        out.append(f"\nNeeds you ({len(result['needs_you'])}):")
+        for entry in result["needs_you"]:
+            out.append(f"{line(entry)}  [{', '.join(entry['tags'])}]")
+    if result["format"]:
+        out.append(f"\nFormat ({len(result['format'])}): see 'Ticket format' in ~/.claude/tk.md")
+        for entry in result["format"]:
+            out.append(f"  {entry['id']}  {'; '.join(entry['missing'])}  {entry['title']}")
+    return "\n".join(out)
+
+
+def main(argv: list[str]) -> int:
+    if "-h" in argv or "--help" in argv:
+        print(__doc__.strip())
+        return 0
+    as_json = "--json" in argv
+    roots = [arg for arg in argv if not arg.startswith("-")]
+    folder = tickets_dir()
+    if folder is None:
+        print("tk lanes: no tickets directory found", file=sys.stderr)
+        return 2
+    tickets = {}
+    for path in sorted(folder.glob("*.md")):
+        ticket = parse(path)
+        if ticket is not None:
+            tickets[ticket["id"]] = ticket
+    for root in roots:
+        if root not in tickets:
+            print(f"tk lanes: no ticket {root}", file=sys.stderr)
+            return 2
+    result = plan(tickets, under(tickets, roots) if roots else None)
+    print(json.dumps(result, indent=2) if as_json else render(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

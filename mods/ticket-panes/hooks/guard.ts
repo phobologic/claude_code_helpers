@@ -2,57 +2,15 @@ import type { EngineInterface, FsStat, On } from 'claude-code'
 
 import { knownRole, resolveRole, role } from './role'
 import type { Role } from './role'
-import { unfinishedRunFor } from './runs'
 
-// The side agent's tool guard (D5, D6, E16). In a side session (R4) it refuses what the side
-// agent may not do: write outside the session root's `.tmp/`, make or publish commits, and, while
-// its ticket is in a running /run-tickets run (R2), use tk beyond reading tickets, adding notes
-// and filing follow-ups under the backlog epic. In a main session every call goes on untouched.
-// It is a guard against mistakes, not a sandbox: it reads what a call names, and Bash text only
-// as far as E16 says.
+// The side agent's tool guard (D5, E16). In a side session (R4) it refuses what the side agent
+// may not do: write outside the session root's `.tmp/`, and make or publish commits. tk is the
+// side agent's to use in full. In a main session every call goes on untouched. It is a guard
+// against mistakes, not a sandbox: it reads what a call names, and Bash text only as far as E16
+// says.
 
 // What a guard that failed answers in a side session.
 const GUARD_FAILED = 'ticket side agent guard failed'
-
-// The tk subcommands a side agent may run while its ticket is in a running run (D6, E16), with
-// `--help` and `-h`, which tk runs as `help`. `dep tree`, `dep cycle` and a `create` under the
-// backlog epic are allowed too (tkUseOf).
-const TK_ALLOWED = new Set([
-  'show',
-  'ls',
-  'list',
-  'query',
-  'ready',
-  'blocked',
-  'closed',
-  'help',
-  '--help',
-  '-h',
-  'add-note',
-  'backlog',
-  'show-multi',
-  'epic-status',
-  'epic-tree',
-  'triage',
-])
-const TK_DEP_ALLOWED = new Set(['tree', 'cycle'])
-// The options of `tk create` that take the next word as their value, as tk's cmd_create reads
-// them, so a value is never read as `--parent`.
-const TK_CREATE_VALUE_OPTIONS = new Set([
-  '-d',
-  '--description',
-  '--design',
-  '--acceptance',
-  '-p',
-  '--priority',
-  '-t',
-  '--type',
-  '-a',
-  '--assignee',
-  '--external-ref',
-  '--parent',
-  '--tags',
-])
 
 // The git subcommands that make or publish commits: always refused in a side session (E16).
 // `pull` is a fetch and a merge or rebase, so it makes commits too.
@@ -61,15 +19,11 @@ const GIT_DENIED = new Set(['commit', 'push', 'merge', 'revert', 'cherry-pick', 
 // subcommand that starts with `-` (`--no-pager`, `--git-dir=<dir>`, `-p`) is an option alone.
 const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env'])
 
-// The shell's reserved words that a command can follow (`do tk close "$t"`, `else git commit`,
-// `time tk close x`), read as words: `(`, `{` and `!` are stripped as characters instead.
+// The shell's reserved words that a command can follow (`do git push`, `else git commit`,
+// `time git merge x`), read as words: `(`, `{` and `!` are stripped as characters instead.
 const RESERVED = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', 'time'])
 // A word that sets a variable for the command after it (`ID=...`), read after quote removal.
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
-// What a tk id can be, as tickets.ts reads one; an empty answer from `tk backlog` is none.
-const TICKET_ID = /^[A-Za-z0-9._-]+$/
-
-const BACKLOG_TIMEOUT_MS = 10_000
 
 // ---------- Bash text (E16) ----------
 
@@ -324,36 +278,6 @@ export function deniedGitOf(words: readonly string[]): string | undefined {
   return GIT_DENIED.has(sub) ? sub : undefined
 }
 
-// A tk command that the allow-list does not let through by itself: how the refusal names it and,
-// for `create`, the parent it files under (undefined without one). Undefined for a command that
-// is not tk, and for one the allow-list takes: tk found by its basename, `tk super <sub>` read as
-// `<sub>`, a bare `tk` being its help.
-export type TkUse = { label: string; parent?: string }
-
-export function tkUseOf(words: readonly string[]): TkUse | undefined {
-  const cmd = fromName(words)
-  if (basename(cmd[0] ?? '') !== 'tk') return undefined
-  const at = cmd[1] === 'super' ? 2 : 1
-  const sub = cmd[at]
-  if (sub === undefined || TK_ALLOWED.has(sub)) return undefined
-  if (sub === 'dep' && TK_DEP_ALLOWED.has(cmd[at + 1] ?? '')) return undefined
-  if (sub === 'create') return { label: 'tk create', parent: createParent(cmd.slice(at + 1)) }
-  return { label: `tk ${sub}` }
-}
-
-// The `--parent` a `tk create` names, read as tk reads its arguments: each option that takes a
-// value takes the next word, and the last `--parent` wins.
-function createParent(args: readonly string[]): string | undefined {
-  let parent: string | undefined
-  let i = 0
-  while (i < args.length) {
-    const arg = args[i] ?? ''
-    if (arg === '--parent') parent = args[i + 1]
-    i += TK_CREATE_VALUE_OPTIONS.has(arg) ? 2 : 1
-  }
-  return parent
-}
-
 // ---------- the refusals ----------
 
 function writeReason(ticket: string, tmp: string, path: string): string {
@@ -362,18 +286,6 @@ function writeReason(ticket: string, tmp: string, path: string): string {
 
 function gitReason(ticket: string, sub: string): string {
   return `This is the side agent for ticket ${ticket}: it may not make or publish commits, so \`git ${sub}\` is refused here. Commits are for the main session.`
-}
-
-function tkReason(ticket: string, runId: string, label: string, backlog: string | undefined): string {
-  const followUps =
-    backlog === undefined
-      ? '`tk create ... --parent <backlog id>`, the id `tk backlog` prints; when there is no backlog epic, `tk backlog ensure` makes one'
-      : `\`tk create ... --parent ${backlog}\``
-  return [
-    `This is the side agent for ticket ${ticket}, which is in the running /run-tickets run ${runId}, so \`${label}\` is refused while the run lasts.`,
-    'Allowed: reading tickets (tk show, ls, list, query, ready, blocked, closed, help, show-multi, epic-status, epic-tree, triage, dep tree, dep cycle),',
-    `notes (\`tk add-note ${ticket} ...\`), and follow-ups under the backlog epic (${followUps}).`,
-  ].join(' ')
 }
 
 // ---------- the checks ----------
@@ -422,40 +334,12 @@ async function judgeWrite($: EngineInterface, ticket: string, path: string): Pro
   return isInside ? undefined : writeReason(ticket, `${root.replace(/\/$/, '')}/.tmp/`, path)
 }
 
-// The backlog epic's id (`tk backlog`, run in the session root), or undefined when there is none
-// or it can't be told.
-async function backlogId($: EngineInterface): Promise<string | undefined> {
-  try {
-    const cwd = await $.session.root()
-    const out = await $.process.run(['tk', 'backlog'], { cwd, timeoutMs: BACKLOG_TIMEOUT_MS })
-    const id = out.stdout.trim()
-    return out.exitCode === 0 && TICKET_ID.test(id) ? id : undefined
-  } catch {
-    return undefined
-  }
-}
-
-// The refusal for a Bash command, or undefined when it may run (E16). A commit-making git
-// subcommand is refused whatever the run. A tk command the allow-list doesn't take is refused only
-// while the side ticket is in a running run (R2); a lookup that fails counts as not in one. Text
-// that can't be split runs.
-async function judgeBash($: EngineInterface, ticket: string, command: string): Promise<string | undefined> {
-  const commands = commandsIn(command)
-  if (commands === undefined) return undefined
-  const uses: TkUse[] = []
-  for (const words of commands) {
+// The refusal for a Bash command, or undefined when it may run (E16): a commit-making git
+// subcommand is refused. Text that can't be split runs.
+function judgeBash(ticket: string, command: string): string | undefined {
+  for (const words of commandsIn(command) ?? []) {
     const sub = deniedGitOf(words)
     if (sub !== undefined) return gitReason(ticket, sub)
-    const use = tkUseOf(words)
-    if (use !== undefined) uses.push(use)
-  }
-  if (uses.length === 0) return undefined
-  const lookup = await unfinishedRunFor($, ticket)
-  if (!('runId' in lookup)) return undefined
-  const backlog = await backlogId($)
-  for (const use of uses) {
-    if (backlog !== undefined && use.parent === backlog) continue
-    return tkReason(ticket, lookup.runId, use.label, backlog)
   }
   return undefined
 }
@@ -492,7 +376,7 @@ export function registerGuard(on: On): void {
     if (ticket === undefined) return next(e)
     const reason =
       e.tool === 'Bash'
-        ? await judgeBash($, ticket, e.command)
+        ? judgeBash(ticket, e.command)
         : await judgeWrite($, ticket, e.tool === 'NotebookEdit' ? e.notebook_path : e.file_path)
     return reason === undefined ? next(e) : { deny: reason }
   }).catch(($, e, next) => onGuardFailure($, e, next))

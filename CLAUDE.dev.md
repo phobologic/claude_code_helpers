@@ -19,10 +19,33 @@ in the private dotfiles repo.
   SHA matches nothing and returns an empty list with no error, so a watcher
   polling it never finishes.
 
+## Working Beside Other Agents
+
+Several sessions often work in one repo at once. Assume so unless told otherwise.
+
+- **Change code in a worktree, not the main checkout**, for anything beyond a
+  small fix the user is watching: a branch of its own under `.worktrees/<name>`.
+  Set it up the way the project's CLAUDE.md says (dependencies, links).
+- **Before merging into the base branch, merge the base into yours** and run
+  the project's check on the result. Other work has landed since you branched.
+- **When a branch is merged, remove it and its worktree** without being asked.
+  Never remove one you did not create: another session may be in it.
+- **Run the tests your change could break, not every test**, while working on
+  one ticket, when the project has a command for that. Every test runs once
+  per batch, before the push.
+- **Report what was not checked.** When handing work back, to a lead agent or
+  the user, use the report in `~/.claude/tk.md` (DONE, SEEN, NOT CHECKED,
+  DIFFERS, SHARED). "Tests pass" says nothing about what nobody ran or looked at.
+- **Before a batch is pushed, it gets one check its authors did not make**:
+  `/code-review` on the whole change, and a run of the product where it can be
+  run. A second agent rereading each small diff is not that check.
+
 ## Issue Tracking (Tickets)
 
 Repos with a `.tickets/` directory track work in tk; read `~/.claude/tk.md`
-before using it.
+before using it. It holds the ticket format, which says what each ticket owns
+and builds on so that tickets can be built in parallel, and `tk lanes` shows
+which can run side by side. `/orchestrate` runs a batch that way.
 
 ## Living Document
 

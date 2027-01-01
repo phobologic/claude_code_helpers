@@ -3,7 +3,7 @@ name: review
 description: >
   Review code with Claude Code's built-in /code-review, then file every finding as a
   tk ticket under a new review epic, deduplicated against open tickets, so
-  /run-tickets can work them. Takes /code-review's level and target. Use only when
+  /orchestrate can work them. Takes /code-review's level and target. Use only when
   the user types /review.
 argument-hint: "[low|medium|high|xhigh|max] [PR number | branch | path ...] [--max-findings <n>|all]"
 disable-model-invocation: true
@@ -91,8 +91,8 @@ for new ones. For each finding, decide:
    product (behavior, wording, content, a tuning number, scope, or a departure
    from a design doc) and nothing in the code or docs settles it, tag it
    `decision`. Put the decision needed, the options and your recommendation in
-   the description. `/run-tickets` asks the owner before any agent implements
-   it; without the tag, the next run implements your recommendation as if it
+   the description. `/orchestrate` asks the owner before any agent implements
+   it; without the tag, the next agent implements your recommendation as if it
    had been approved.
 5. **Already ticketed?** Run `tk backlog find <file name> <function or symbol>`
    from the repo root. If an open ticket's fix would also fix this finding, add a
@@ -138,10 +138,11 @@ tk create "<concise title>" -p <0-3> --parent <parent> --tags code-review[,preex
 **Source**: /code-review <level> at <sha>[, verdict <verdict>]
 ```
 
-Keep `**Files**:` lines to paths and line numbers: `/run-tickets` reads them to
-tell which tickets touch the same file. Every ticket gets acceptance criteria,
-lows included, so `/run-tickets` can verify the fix. For a `decision` ticket,
-write them for your recommended option.
+This is the short form of the ticket format in `~/.claude/tk.md`. Keep
+`**Files**:` lines to paths and line numbers, paths first: `tk lanes` reads
+them as the files the fix owns, to tell which tickets can be fixed side by
+side. Every ticket gets acceptance criteria, lows included, so the fix can be
+checked. For a `decision` ticket, write them for your recommended option.
 
 ## Step 5: Summary
 
@@ -164,4 +165,4 @@ Decisions for you: <id>: <the decision needed>, one per line, or "none"
 Then the next steps:
 
 - `tk triage --epic <EPIC_ID> --sort priority,created` to read the tickets
-- `/run-tickets <EPIC_ID>` to fix them; it asks about `decision` tickets first
+- `/orchestrate <EPIC_ID>` to fix them in parallel; it asks about `decision` tickets first

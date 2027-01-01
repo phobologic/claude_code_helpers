@@ -6,22 +6,20 @@ marketplace, `claude-mods`, like `languages/`.
 
 | Mod | What it does |
 |---|---|
-| `workflow-monitor` | A live band above the prompt, full width, under the transcript. It shows a `/run-tickets` run of the session's repo (from `run-tickets-status --json`): the newest one the session launched, so a run another session starts later in the same repo does not take its place, or else the repo's newest. It shows its progress and each ticket not merged yet, with when its current step started. Below that, a count of the agents workflow scripts started in the session, and each one still running with its start time and how long it has run. Shows on the first workflow agent of a session. `/workflow-monitor` shows or hides it, and once hidden it stays hidden for the session until shown again. When it is taller than its room (at most half the terminal) it scrolls; its `[-]` mark collapses it. While `ticket-panes` is loaded, each of those tickets' ids is a button that opens the ticket, as a reply's ticket button does. It draws only its own row of the band; Claude Code stacks each mod's row, so another mod's band (such as `ticket-panes`' ticket band in a side pane) shows beside it. |
 | `worktree-snapshots` | Before each Bash command, saves the session's git checkout (tracked files as they are on disk, and untracked files that are not ignored) as a snapshot, so work a command destroys can be restored. Snapshots are kept for 3 days, then git cleans them up. It never asks anything and never stops a command. The `snapshots` skill (`/worktree-snapshots:snapshots`) lists, inspects and restores them. |
-| `ticket-panes` | Makes tk tickets clickable. A reply that mentions tickets gets a dim `tickets:` row under it, a button per ticket. In a session running in Herdr's desktop app (herdr-app with herdr-core), a button opens a Claude agent for that ticket in a side pane to the right, with the ticket drawn in a band above its prompt and, while a `/run-tickets` run is working on the ticket, the run's live status for it in a pane below. Outside Herdr, and inside a side pane, a button opens a read-only ticket pane in Claude Code instead. |
+| `ticket-panes` | Makes tk tickets clickable. A reply that mentions tickets gets a dim `tickets:` row under it, a button per ticket. In a session running in Herdr's desktop app (herdr-app with herdr-core), a button opens a Claude agent for that ticket in a side pane to the right, with the ticket drawn in a band above its prompt. Outside Herdr, and inside a side pane, a button opens a read-only ticket pane in Claude Code instead. |
 | `project-nudge` | A band above the prompt that says what to do next in this repo, from the repo's own `.claude/nudge/run` script: a title, a few lines, and a Load button that fills the prompt with the next command. The first time, it asks before running the script, and it asks again whenever the script or a file it relies on changes. The `nudge-setup` skill (`/project-nudge:nudge-setup`) writes the script for a repo. |
 | `clockwork-owl` | A sarcastic brass owl floating above the prompt's right edge. Its mood follows the session (working, waiting on you, a failed test run, asleep), and now and then it says something in a bubble: canned lines, or a Haiku remark about what you've been doing. A repo can tune its voice and what it reacts to in `.claude/owl.json`. `/owl` hushes or hides it. |
 
 ## Install
 
 `make install` at the repo root does this: `worktree-snapshots` and `project-nudge`
-with either toolkit, and `workflow-monitor` and `ticket-panes` with `dev` (a switch to
-`base` uninstalls those two). By hand, once per machine, then once per mod. The user
+with either toolkit, and `ticket-panes` with `dev` (a switch to `base` uninstalls
+it). By hand, once per machine, then once per mod. The user
 scope loads it in every session:
 
 ```
 claude plugin marketplace add ~/git/claude_code/mods
-claude plugin install workflow-monitor@claude-mods --scope user
 claude plugin install ticket-panes@claude-mods --scope user
 claude plugin install worktree-snapshots@claude-mods --scope user
 claude plugin install project-nudge@claude-mods --scope user
@@ -43,29 +41,6 @@ claude plugin test mods/<mod>       # the mod's *.test.ts(x) files, run against 
 
 The mod API's types are written next to a mod (`.claude-plugin/types/`) the first time
 a session loads it from a folder you own.
-
-`workflow-monitor` notes:
-- It sees only agents started in its own session, after it loaded. A resumed run's
-  replayed agents are not shown.
-- The run section needs `run-tickets-status` on the session's `PATH`, and reads the run
-  of the repo the session was started in. It refreshes every 30 seconds while something
-  runs and every 5 minutes otherwise, and only while the band is being drawn.
-- It gives way to a survey, which uses the same band. Other mods' bands are their own
-  rows, which Claude Code stacks with this one, so both show.
-- Hooks modules have no `Date`, so local times come from the UTC offset `date +%z`
-  gives at session start. When that never ran or failed (a `/clear` raises no session
-  start), the next poll reads it, and times show in UTC until then.
-- The session's runs are the run ids its workflow agents carry. One of them is shown
-  only when `run-tickets-status --list` names it, so another workflow's agents never
-  pick the run. Once the session has launched a run, the band stays on it after it
-  finishes, even when another session starts a newer one.
-- With `ticket-panes` loaded, each unmerged ticket's id in the run section is a button
-  that opens the ticket through `$.ticketPanes.open`, the way a reply's ticket button
-  does (see the `ticket-panes` notes). It declares no dependency on that mod: it asks
-  whether `ticket-panes` is there at session start, and on its first draw after a
-  reload, and draws the rows as plain text when it is not. A `ticket-panes` enabled
-  later turns the ids into buttons after `/reload-plugins`. Clicks need the
-  fullscreen layout, as for `ticket-panes`' own buttons.
 
 `worktree-snapshots` notes:
 - Each snapshot is a commit whose parent is `HEAD`, on `refs/snapshots/bash` for the
@@ -117,7 +92,7 @@ a session loads it from a folder you own.
   ref's previous value, and gc keeps both. The refs are never pushed, since `git push`
   sends only branches and tags.
 - It snapshots the checkout the session is in (`$.session.cwd()`), not a folder a
-  command `cd`s into. A `/run-tickets` agent working in its own worktree is not covered.
+  command `cd`s into. An agent working in a worktree of its own is covered only by its own session.
 - A snapshot that fails or times out (30 seconds) never stops the command; the first
   failure in a session shows as a toast. Needs `python3` and `git` (2.26 or later) on
   the session's `PATH`. Its own checks: `python3 mods/worktree-snapshots/bin/snapshot.test.py` and `snapctl.test.py`.
@@ -152,12 +127,11 @@ a session loads it from a folder you own.
   supported: there a click opens the read-only pane.
   - The same ticket again focuses its agent.
   - Leaving the side Claude (`/exit`, ctrl+c or ctrl+d in the pane) ends the pane's
-    program, so herdr-app closes the side pane, and the side session closes the
-    run-activity pane below it; `/clear` and `/resume` there keep them. The next click
-    on the ticket opens a fresh side pane that resumes its conversation. A side pane
-    whose terminal still shows but whose agent hc no longer shows live is closed with
-    the pane below it on the next click, which opens the ticket in a fresh pane the
-    same way.
+    program, so herdr-app closes the side pane; `/clear` and `/resume` there keep it.
+    The next click on the ticket opens a fresh side pane that resumes its
+    conversation. A side pane whose terminal still shows but whose agent hc no longer
+    shows live is closed on the next click, which opens the ticket in a fresh pane
+    the same way.
   - Another ticket, while the side agent is idle: the agent is ended and its pane
     closed, and the clicked ticket opens in a fresh pane. Ending it sends ctrl+c, which
     clears anything typed in the side pane and not sent, then types `/exit` with
@@ -210,47 +184,24 @@ a session loads it from a folder you own.
   - `git commit`, `push`, `merge`, `revert`, `cherry-pick`, `am`, `rebase` and `pull`,
     always. git is found by its basename and past its global options (`-C <dir>`,
     `-c <k=v>`, `--git-dir=...`, `--no-pager`).
-  - While the ticket is in a running `/run-tickets` run, any tk command but reading
-    tickets (`show`, `ls`, `list`, `query`, `ready`, `blocked`, `closed`, `help`,
-    `show-multi`, `epic-status`, `epic-tree`, `triage`, `backlog`, `dep tree`,
-    `dep cycle`), `add-note`, and `create` with `--parent` the backlog epic (the id
-    `tk backlog` prints). The ticket is in a run when a run of the repo whose state is
-    `running` (one whose workflow died without finishing included) holds it unmerged,
-    as `run-tickets-status --find-ticket` says. A run whose merges halted starts no
-    more tickets, but the ones already in flight run on until they reach their merge
-    step. Until the run ends, its unmerged tickets (the halted one included) still
-    count as in it. Once it ends, tk is unlimited again. Outside a run tk is unlimited, and so it is when the
-    lookup fails.
   - Any call the guard itself fails on (`ticket side agent guard failed`).
 - How the guard reads Bash: it splits the text on newlines, `;`, `&&`, `||`, `|`, a
   lone `&` and a group's parentheses, reads the commands inside every `$(...)` and
   backtick group, strips a leading `(`, `{` or `!`, and reads past `env`, `K=V`
   assignments and the reserved words `if`, `then`, `elif`, `else`, `do`, `while`,
-  `until` and `time`, so `for t in ...; do tk close "$t"; done` is judged. tk is found
-  by its basename (`/path/tk`), and `tk super <sub>` as `<sub>`. A heredoc's lines
-  are read as commands too, which errs on the safe side. It does not see `time -p ...`,
-  `function f { ...; }`, `coproc ...`, `xargs ... tk close`, the `command`, `exec` and
+  `until` and `time`, so `for b in ...; do git merge "$b"; done` is judged. git is
+  found by its basename (`/path/git`). A heredoc's lines are read as commands too,
+  which errs on the safe side. It does not see `time -p ...`,
+  `function f { ...; }`, `coproc ...`, `xargs ... git commit`, the `command`, `exec` and
   `nohup` wrappers, `sh -c` bodies or git aliases, and text it can't split (a quote
   left open, such as an apostrophe in a heredoc body) runs.
-- The activity pane: while a `/run-tickets` run is working on the ticket, a click
-  that opens or focuses its side pane also opens a pane below it running
-  `run-tickets-status --ticket <id> --watch 30 <run-id>`, the run's opening lines and
-  the ticket's block, drawn again every 30 seconds. It is checked on each click only,
-  so a click after the run is done closes it, and a switch to another ticket closes it
-  with the side pane. The watch is the pane's own program, so Ctrl-C in it, or the
-  watch ending, closes the pane. A click keeps it only while `hc get` shows its
-  terminal still running that watch for the run that holds the ticket now: after a
-  `--resume` under a new run id, or when hc can't say, the click replaces it with a
-  fresh watch. When the lookup fails, or the new pane can't be split, the side pane
-  stays and the toast says `no run activity for <id>: <what failed>`.
 - Outside Herdr the button opens the read-only pane: the ticket from its file with
   everything shown, notes included, and no agent. Esc closes it. Another ticket
   replaces it, with a toast `Showing <new> (replaced <old>)`.
-- Needs on the session's `PATH`: `hc` and `herdr-app` for side panes,
-  `run-tickets-status` for the activity pane and the guard's run lookup, and `tk` for
-  the guard's backlog lookup; and `/usr/bin/uuidgen` for new conversations. The side
-  and activity panes start with the herdr-core's environment, not the session's, so
-  `claude` and `run-tickets-status` must be on the core's login `PATH` too. A side pane
+- Needs on the session's `PATH`: `hc` and `herdr-app` for side panes, and
+  `/usr/bin/uuidgen` for new conversations. The side pane starts with the
+  herdr-core's environment, not the session's, so `claude` must be on the core's
+  login `PATH` too. A side pane
   starts (through `env`) with `TICKET_PANES_TICKET`, `TICKETS_DIR` and
   `TICKET_PANES_CWD` (the folder it starts in) set, `CLAUDE_SIDE_SESSION=ticket-panes`
   (the shared side-session marker, which keeps `project-nudge` quiet there), and
@@ -266,7 +217,7 @@ a session loads it from a folder you own.
 - For other plugins: `$.ticketPanes.open({ id })` opens a ticket the same way, and
   `$.ticketPanes.available({})` answers true while the mod is loaded. Call both in a
   try/catch with no `dependencies` entry, which would stop the caller loading without
-  this mod; workflow-monitor's `hooks/ticket-panes.d.ts` declares their types.
+  this mod.
 
 `project-nudge` notes:
 - A repo opts in by committing `.claude/nudge/run` (an executable that prints one JSON

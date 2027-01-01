@@ -3,8 +3,7 @@ import { expect, test } from 'claude-code/testing'
 
 import { app, appDo, closePane, field, hc, text } from './herdr'
 
-// herdr.ts's two runners, the ones route.ts, switch.ts and activity.ts call Herdr through. They run
-// against a stand-in `$` whose `process.run` gives one faked answer and records what it was asked.
+// herdr.ts's two runners, the ones route.ts and switch.ts call Herdr through. They run against a stand-in `$` whose `process.run` gives one faked answer and records what it was asked.
 // - `hc <args> --json` answers JSON on stdout, and on failure exits non-zero (3 for not_found) with
 //   `{ error: { kind, message, hint } }` on stderr.
 // - `herdr-app ls` and `herdr-app do <command> <json>` answer JSON on stdout, and on failure exit 1

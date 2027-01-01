@@ -1,7 +1,0 @@
-{
-  "name": "workflow-monitor",
-  "version": "0.1.0",
-  "description": "A live band above the prompt with the ticket state of the repo's /run-tickets run and the session's running workflow agents",
-  "author": { "name": "mike" },
-  "types": "./types/index.d.ts"
-}

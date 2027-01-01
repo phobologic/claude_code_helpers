@@ -1,6 +1,6 @@
 import type { EngineInterface, On } from 'claude-code'
 
-import { agentStatus, closePane, exitAgent, isIdle, isOurs, isYes, launch, updateSide } from './herdr'
+import { agentStatus, exitAgent, isIdle, launch, updateSide } from './herdr'
 import type { Side } from './herdr'
 import { notify } from './notify'
 import type { Role } from './role'
@@ -31,22 +31,11 @@ function isConfirmed(side: Side, id: string, now: number): boolean {
   return elapsed >= 0 && elapsed < CONFIRM_MS
 }
 
-// Closes the recorded activity pane while it is ours, by herdr.ts's window look (E9): a pane not ours is
-// never closed. A look Herdr does not answer throws its SidePaneError (`herdr-app ls`) before anything
-// is closed or the record changed, so the click goes the way of any other Herdr failure (D13). A
-// close that fails is passed over: the switch goes on.
-async function closeActivity($: EngineInterface, side: Side): Promise<void> {
-  const { activityPaneId, activityTerminalId } = side
-  if (activityPaneId === undefined || activityTerminalId === undefined) return
-  if (isYes(await isOurs($, activityPaneId, activityTerminalId))) await closePane($, activityPaneId)
-}
-
-// E4: closes the activity pane, ends the side agent and closes its pane, then opens `id` in a fresh
-// pane split right of the main one. The record goes before the launch, so a launch that fails
-// (it throws a SidePaneError) leaves no record of the panes closed here.
+// E4: ends the side agent and closes its pane, then opens `id` in a fresh pane split right of the
+// main one. The record goes before the launch, so a launch that fails (it throws a SidePaneError)
+// leaves no record of the pane closed here.
 async function switchTo($: EngineInterface, side: Side, id: string): Promise<SwitchResult> {
   declined = undefined
-  await closeActivity($, side)
   await exitAgent($, side.paneTerminalId, side.paneId)
   await updateSide($, () => undefined)
   return { kind: 'opened', ...(await launch($, id)) }
