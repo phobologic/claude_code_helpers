@@ -97,7 +97,7 @@ To add language auto-formatting hooks to a project:
 - Plugins provide PostToolUse hooks for auto-formatting (goimports, ruff, biome/prettier)
 - Installed per-project with `/plugin install` — no `settings.json` editing required
 - Rules (coding conventions) are loaded globally via `~/.claude/rules/` symlinks set up by `install.sh`
-- Rules are path-scoped: Go rules only load for `*.go` files, Python rules for `*.py` files, JS rules for `*.ts`/`*.js`/`*.svelte` files
+- Rules are path-scoped: Go rules only load for `*.go` files, Python rules for `*.py` files, JS rules for `*.ts`/`*.svelte` files
 - See `languages/README.md` for details
 
 ### Mods

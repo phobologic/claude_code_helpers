@@ -60,7 +60,7 @@ elsewhere are left alone.
 - `~/.claude/optional_rules/` → `optional_rules/` *(opt-in rules for `/load-shared-rule`)*
 - `~/.claude/rules/go.md` → `languages/go/rules/CLAUDE.md` *(path-scoped to `*.go` files)*
 - `~/.claude/rules/python.md` → `languages/python/rules/CLAUDE.md` *(path-scoped to `*.py` files)*
-- `~/.claude/rules/js.md` → `languages/js/rules/CLAUDE.md` *(path-scoped to `*.ts`/`*.js`/`*.svelte` files)*
+- `~/.claude/rules/js.md` → `languages/js/rules/CLAUDE.md` *(path-scoped to `*.ts`/`*.svelte` files)*
 - `~/.local/bin/tk-show-multi` → `bin/tk-show-multi` *(tk plugin)*
 - `~/.local/bin/tk-epic-status` → `bin/tk-epic-status` *(tk plugin)*
 - `~/.local/bin/tk-triage` → `bin/tk-triage` *(tk plugin)*
