@@ -107,6 +107,9 @@ work rewrites it in the full shape.
   the first ticket gives that file an extension point (a registry, a list
   of hooks, one file per thing), and is the only one that owns it. Every
   later ticket then owns a new file of its own and touches the shared one.
+  The same goes for a shared test file: each ticket owns a test file of
+  its own. Where the file cannot be split sensibly, the tickets were never
+  parallel work: make them one ticket, or say they run in a row.
 - **Keep producers small.** A ticket others wait on holds the contract and
   the least code that makes it real, so it lands early. What can wait goes
   in a ticket of its own.
@@ -124,6 +127,9 @@ work rewrites it in the full shape.
 
 Run `tk lanes <epic>` after creating a batch: "Hold" lines show tickets that
 will queue behind each other on a file, which is the sign a seam is missing.
+"Contended" lists each file that three or more open tickets own, ready or
+not. Those tickets run one at a time however many agents there are, so
+fix the cut before handing them out: a seam ticket, or fewer tickets.
 
 ### The report
 

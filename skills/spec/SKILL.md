@@ -67,9 +67,13 @@ Show the plan before creating anything:
 - **The shape in one line**, such as `A -> {B, C, D, E} -> F`, and how many
   agents the widest step keeps busy.
 
-If most tickets would queue on one file, the plan is missing a seam: add
-the ticket that makes one, before the slices. If the work is truly serial,
-say so and do not force it apart.
+Before writing the tickets down, list the files each would own, test files
+included, and look for any file on more than two lists. That plan is
+missing a seam: add the ticket that splits the file or gives it an
+extension point, before the slices, so each slice owns a file of its own
+and only touches the shared one. If the file cannot be split sensibly,
+make those tickets one ticket. If the work is truly serial, say so and do
+not force it apart.
 
 Before showing it, hand the plan to a fresh subagent with no other context
 and ask it to find: a ticket it could not start from the ticket text alone,
@@ -98,7 +102,7 @@ T1=$(tk create "<imperative title>" -t task -p 2 --parent $EPIC -d "$(cat .tmp/s
   their criteria assume.
 
 Finish with `tk lanes $EPIC` and show its output. It must list no "Format"
-lines, and "Side by side now" should match the first step of the plan's
+or "Contended" lines, and "Side by side now" should match the first step of the plan's
 shape. A "Hold" line means two tickets own one file: fix the tickets, not
 the order.
 

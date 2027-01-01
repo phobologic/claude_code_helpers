@@ -11,6 +11,7 @@ under the given epics (all open tickets without one):
   Hold               ready, but a ticket above owns a file it owns or touches
   Waiting            open deps, with what each waits on
   Needs you          tagged decision or needs-human
+  Contended          files three or more open tickets own, ready or not
   Format             tickets that lack an Owns/Touches line or acceptance criteria
 
 A ticket is ready when it is open, is not an epic, carries neither gate tag,
@@ -34,6 +35,8 @@ import sys
 from pathlib import Path
 
 GATE_TAGS = ("decision", "needs-human")
+# Two owners of a file is a queue of two. Three or more is a missing seam.
+CONTENDED_AT = 3
 OWNS_RE = re.compile(r"^\s*[-*]?\s*\*\*Owns\*\*\s*:\s*(.*)$", re.IGNORECASE)
 TOUCHES_RE = re.compile(r"^\s*[-*]?\s*\*\*Touches\*\*\s*:\s*(.*)$", re.IGNORECASE)
 LEGACY_RE = re.compile(r"^\s*[-*]?\s*\*\*Files\*\*\s*:\s*(.*)$", re.IGNORECASE)
@@ -205,7 +208,26 @@ def plan(tickets: dict[str, dict], scope: set[str] | None) -> dict:
             result["now"].append(entry)
     for key in ("waiting", "needs_you"):
         result[key].sort(key=lambda e: (e["priority"], e["id"]))
+    result["contended"] = contended(work)
     return result
+
+
+def contended(work: list[dict]) -> list[dict]:
+    """Files that CONTENDED_AT or more open tickets own, most owners first.
+
+    Every open ticket counts, ready or not: the owners of one file can only
+    run one at a time whenever they start.
+    """
+    owners: dict[str, list[str]] = {}
+    for ticket in work:
+        for path in ticket["owns"]:
+            owners.setdefault(path, []).append(ticket["id"])
+    found = [
+        {"file": path, "owners": sorted(ids)}
+        for path, ids in owners.items()
+        if len(ids) >= CONTENDED_AT
+    ]
+    return sorted(found, key=lambda e: (-len(e["owners"]), e["file"]))
 
 
 def line(entry: dict) -> str:
@@ -230,6 +252,13 @@ def render(result: dict) -> str:
         out.append(f"\nNeeds you ({len(result['needs_you'])}):")
         for entry in result["needs_you"]:
             out.append(f"{line(entry)}  [{', '.join(entry['tags'])}]")
+    if result["contended"]:
+        out.append(
+            f"\nContended ({len(result['contended'])}): "
+            "owned by three or more tickets, which can only run one at a time"
+        )
+        for entry in result["contended"]:
+            out.append(f"  {entry['file']}  {len(entry['owners'])} tickets: {', '.join(entry['owners'])}")
     if result["format"]:
         out.append(f"\nFormat ({len(result['format'])}): see 'Ticket format' in ~/.claude/tk.md")
         for entry in result["format"]:
