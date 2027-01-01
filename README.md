@@ -89,7 +89,7 @@ Skills are invoked with `/skill-name` in Claude Code. After `make install` with 
 | Skill | Description |
 |-------|-------------|
 | `/spec [idea]` | Turn a rough idea into a `tk` epic of tickets cut to be built in parallel. Reads the code and design docs first, asks each product decision one at a time with a recommendation, and writes tickets in the format in `tk.md` |
-| `/orchestrate <epic-id> \| <id> [id ...]` | Build tickets in parallel: one agent per ticket in its own worktree (Herdr panes where available, else subagents), with the session as lead. It picks what can run side by side with `tk lanes`, checks and merges each ticket, then runs the full suite and `/code-review` once on the whole batch. Never pushes |
+| `/orchestrate <epic-id> \| <id> [id ...]` | Build tickets in parallel: one agent per ticket in its own worktree (Herdr panes where available, else subagents), with the session as lead. It picks what can run side by side with `tk lanes`, checks and merges each ticket into a batch branch, then runs the full suite and `/code-review high` once on the whole batch before merging it into the branch you started on. Never pushes |
 | `/review [level] [target]` | Claude Code's `/code-review`, with every finding filed as a `tk` ticket for `/orchestrate` |
 | `/design-sprint [--scan] [-- guidance]` | Multi-agent GAN-style design sprint producing a frontend spec |
 | `/playwright-explore <url> [scenario:<name>] [roles:…] [time:…] [-- scenario]` | Spawn simulated users to explore a running app and file `tk` tickets |

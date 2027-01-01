@@ -36,8 +36,17 @@ tk show-multi <ids>            # read every ticket you will hand out
   the project's tests are heavy. Start **Hold** and **Waiting** tickets as
   the ones ahead of them merge. Run `tk lanes` again after every merge.
 
-Note the branch you started on: that is the base. Say which tickets you
-are starting and which wait, in two lines, and go. Do not ask first.
+Note the branch you started on: that is the owner's branch, and it is
+touched once, at the end. Make a batch branch off it in a worktree of its
+own: `git branch batch/<name> <owner's branch>`, then
+`worktree-init batch-<name> . batch/<name>` (or `git worktree add`), with
+the epic id or a short word as the name. Below, **the base** is the batch
+branch: tickets branch from it and merge into it, and every merge and
+`git branch -d` runs in its worktree. For one or two small tickets, skip
+the batch branch and use the owner's branch as the base.
+
+Say which tickets you are starting and which wait, in two lines, and go.
+Do not ask first.
 
 ## 2. One agent per ticket
 
@@ -46,10 +55,14 @@ the base: `git branch ticket/<id> <base>`, then `worktree-init <id> . ticket/<id
 where it is installed (it applies the repo's `.worktreelinks`), else
 `git worktree add .worktrees/<id> ticket/<id>`. Then `tk start <id>`.
 
+Two small tickets that own the same file can share one agent and one
+worktree, one after the other: a commit and a report for each.
+
 - **In Herdr** (`$HC_TERMINAL_ID` is set): read `hc --skill` and
   `herdr-app --skill`, open one new tab with a pane per ticket, and start an
-  interactive agent in each with `hc run --bg --name <id> --cwd <worktree>`.
-  The owner can watch and talk to them there.
+  interactive agent in each with `hc run --bg --name <id> --cwd <worktree>`,
+  running `claude --permission-mode auto` unless the owner named another
+  mode. The owner can watch and talk to them there.
 
   Lay the tab out as a grid, never a row. A split halves the pane it is given,
   so splitting right again and again leaves one wide pane and slivers. Name
@@ -67,7 +80,12 @@ where it is installed (it applies the repo's `.worktreelinks`), else
 
   A pane closes when its agent ends. For the next ticket, split the largest
   pane left in the tab (down if it is a full column, right if it is a full
-  row), so the tab goes back to two columns of two.
+  row), so the tab goes back to two columns of two. The tab closes with its
+  last pane: when one agent is left and more tickets follow, start the next
+  agent before the finished one ends.
+
+  `hc wait` can return for a message that was already delivered. Look at the
+  terminal's state before acting on a wait that ended.
 - **Otherwise**: one background subagent per ticket with the Agent tool.
 
 The first message is the whole brief. Adapt this:
@@ -112,18 +130,37 @@ file means two tickets owned it: resolve it with the agent that knows the
 code. Then `tk close <id>`, remove the worktree and the branch, and start
 what that merge unblocked.
 
+**Review early what others build on.** When a ticket still to come in the
+batch owns a file this one owned, or consumes what it produced, start a
+background agent on `/code-review medium` of this ticket's merge as soon as
+it is in, and carry on. A bug found now is fixed before more code stands on
+it. This does not replace the review of the batch.
+
 ## 4. Review the batch
 
-When the last ticket is merged:
+When the last ticket is merged, start these two together:
 
-1. Run the project's full test suite once, in the background.
-2. Run `/code-review` on everything the batch changed (`<base at start>..HEAD`).
-   It reads the whole change fresh, which no ticket's agent did. Fix what it
-   finds that the batch caused, through an agent for anything beyond a few
-   lines. File the rest with `tk backlog ensure` as its parent, after a
-   `tk backlog find` for a ticket that already covers it.
-3. Use the product once through the paths the batch changed, when it has a
-   way to be run.
+- The project's full test suite, once, in the background.
+- `/code-review high --max-findings all` on everything the batch changed
+  (`<owner's branch>...<base>`). Always give the level: without one,
+  `/code-review` reuses whichever the owner typed last. Tell the owner which
+  level is running, and use another only if they ask. It reads the whole
+  change fresh, which no ticket's agent did, and some bugs only exist
+  between tickets.
+
+Act on findings as they are listed, without waiting for the review to end.
+Fix what the batch caused, through an agent for anything beyond a few
+lines, and run the tests those fixes could break, not the full suite again.
+File the rest with `tk backlog ensure` as its parent, after a
+`tk backlog find` for a ticket that already covers it.
+
+Then use the product once through the paths the batch changed, when it has
+a way to be run.
+
+When the suite passes and the fixes are in, bring the owner's branch into
+the batch branch, run the merge check, and merge the batch into the owner's
+branch with `--no-ff`. If that checkout has uncommitted changes, leave the
+merge to the owner and say so. Then remove the batch worktree and branch.
 
 Never push. Report to the owner:
 
