@@ -32,7 +32,7 @@ tk show-multi <ids>            # read every ticket you will hand out
 - **Format** lines: rewrite a ticket you will run into the full format first
   (`tk add-note` the Owns, Touches, criteria and check). An agent can only
   be as good as its brief, and Owns lines are what keep agents apart.
-- Run the **Side by side now** tickets, up to about four at once, fewer if
+- Run the **Side by side now** tickets, at most four at once, fewer if
   the project's tests are heavy. Start **Hold** and **Waiting** tickets as
   the ones ahead of them merge. Run `tk lanes` again after every merge.
 
@@ -50,6 +50,18 @@ where it is installed (it applies the repo's `.worktreelinks`), else
   `herdr-app --skill`, open one new tab with a pane per ticket, and start an
   interactive agent in each with `hc run --bg --name <id> --cwd <worktree>`.
   The owner can watch and talk to them there.
+
+  Lay the tab out as a grid, never a row. A split halves the pane it is given,
+  so splitting right again and again leaves one wide pane and slivers. Name
+  the pane in every split (`herdr-app do pane.split --direction <d> --pane <p>`)
+  instead of relying on focus:
+  - two tickets: split the first pane right.
+  - three or four: split the first pane right, then split each of those two
+    panes down (only the left one for three). That is two columns of two.
+
+  A pane closes when its agent ends. For the next ticket, split the largest
+  pane left in the tab (down if it is a full column, right if it is a full
+  row), so the tab goes back to two columns of two.
 - **Otherwise**: one background subagent per ticket with the Agent tool.
 
 The first message is the whole brief. Adapt this:
