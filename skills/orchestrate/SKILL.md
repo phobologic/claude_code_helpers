@@ -59,6 +59,12 @@ where it is installed (it applies the repo's `.worktreelinks`), else
   - three or four: split the first pane right, then split each of those two
     panes down (only the left one for three). That is two columns of two.
 
+  Name each pane for a glance: `herdr-app do pane.rename --pane <p> --name
+  "<id>: <three or four words of the title>"`. Keep the agent's `hc` name the
+  bare ticket id: that is its address for `hc send`, and hc allows only
+  `a-z 0-9 - _` there, 32 at most. Name the tab after the batch (the epic's
+  title, or what the tickets share).
+
   A pane closes when its agent ends. For the next ticket, split the largest
   pane left in the tab (down if it is a full column, right if it is a full
   row), so the tab goes back to two columns of two.
