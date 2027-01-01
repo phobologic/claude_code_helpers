@@ -197,12 +197,40 @@ class LanesTest(unittest.TestCase):
     def test_a_file_three_tickets_own_is_contended_whatever_their_state(self):
         got = self.lanes({
             "t-a": ticket("t-a", files("src/hot.py, src/pair.py")),
-            "t-b": ticket("t-b", files("src/hot.py, src/pair.py"), deps=("t-a",)),
+            "t-b": ticket("t-b", files("src/hot.py, src/pair.py"), deps=("t-x",)),
             "t-c": ticket("t-c", files("src/hot.py"), tags=("decision",)),
             "t-d": ticket("t-d", files("src/d.py", touches="src/hot.py")),
             "t-e": ticket("t-e", files("src/hot.py"), status="closed"),
+            "t-x": ticket("t-x", files("src/x.py")),
         })
-        self.assertEqual(got["contended"], [{"file": "src/hot.py", "owners": ["t-a", "t-b", "t-c"]}])
+        self.assertEqual(
+            got["contended"],
+            [{"file": "src/hot.py", "owners": ["t-a", "t-b", "t-c"], "at_once": 3}],
+        )
+
+    def test_contended_leaves_out_owners_a_dep_already_orders(self):
+        chain = {
+            "t-a": ticket("t-a", files("src/hot.py")),
+            "t-b": ticket("t-b", files("src/hot.py"), deps=("t-a",)),
+            # Waits on t-b through t-mid, which does not own the file.
+            "t-c": ticket("t-c", files("src/hot.py"), deps=("t-mid",)),
+            "t-mid": ticket("t-mid", files("src/mid.py"), deps=("t-b",)),
+            "t-d": ticket("t-d", files("src/hot.py")),
+        }
+        self.assertEqual(self.lanes(chain)["contended"], [])
+        got = self.lanes({**chain, "t-e": ticket("t-e", files("src/hot.py"))})
+        self.assertEqual(got["contended"][0]["at_once"], 3)
+        self.assertEqual(len(got["contended"][0]["owners"]), 5)
+
+    def test_contended_counts_owners_that_all_wait_on_one_first_owner(self):
+        got = self.lanes({
+            "t-first": ticket("t-first", files("src/hot.py")),
+            "t-a": ticket("t-a", files("src/hot.py"), deps=("t-first",)),
+            "t-b": ticket("t-b", files("src/hot.py"), deps=("t-first",)),
+            "t-c": ticket("t-c", files("src/hot.py"), deps=("t-first",)),
+            "t-d": ticket("t-d", files("src/hot.py"), deps=("t-c",)),
+        })
+        self.assertEqual(got["contended"][0]["at_once"], 3)
 
     def test_contended_counts_only_tickets_in_scope_and_shows_in_text(self):
         tickets = {
@@ -214,7 +242,7 @@ class LanesTest(unittest.TestCase):
         self.assertEqual(self.lanes(tickets, "t-epic")["contended"], [])
         done = self.run_lanes(tickets)
         self.assertIn("Contended (1):", done.stdout)
-        self.assertIn("src/hot.py  3 tickets: t-a, t-b, t-c", done.stdout)
+        self.assertIn("src/hot.py  3 tickets, 3 could run at once: t-a, t-b, t-c", done.stdout)
 
     def test_text_output_and_errors(self):
         done = self.run_lanes({

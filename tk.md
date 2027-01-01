@@ -127,9 +127,12 @@ work rewrites it in the full shape.
 
 Run `tk lanes <epic>` after creating a batch: "Hold" lines show tickets that
 will queue behind each other on a file, which is the sign a seam is missing.
-"Contended" lists each file that three or more open tickets own, ready or
-not. Those tickets run one at a time however many agents there are, so
-fix the cut before handing them out: a seam ticket, or fewer tickets.
+"Contended" lists each file owned by three or more open tickets that no dep
+puts in order, ready or not, and says how many could run at once if the
+file were split. As it stands they run one at a time however many agents
+there are, so fix the cut before handing them out: a seam ticket, or fewer
+tickets. Owners that deps already order are not counted: a seam would not
+free them.
 
 ### The report
 

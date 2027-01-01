@@ -11,7 +11,8 @@ under the given epics (all open tickets without one):
   Hold               ready, but a ticket above owns a file it owns or touches
   Waiting            open deps, with what each waits on
   Needs you          tagged decision or needs-human
-  Contended          files three or more open tickets own, ready or not
+  Contended          files where three or more open owners have no dep order
+                     between them: a split would let that many run at once
   Format             tickets that lack an Owns/Touches line or acceptance criteria
 
 A ticket is ready when it is open, is not an epic, carries neither gate tag,
@@ -35,7 +36,8 @@ import sys
 from pathlib import Path
 
 GATE_TAGS = ("decision", "needs-human")
-# Two owners of a file is a queue of two. Three or more is a missing seam.
+# Two tickets queued on a file is a queue of two. Three that could otherwise
+# run at once is a missing seam.
 CONTENDED_AT = 3
 OWNS_RE = re.compile(r"^\s*[-*]?\s*\*\*Owns\*\*\s*:\s*(.*)$", re.IGNORECASE)
 TOUCHES_RE = re.compile(r"^\s*[-*]?\s*\*\*Touches\*\*\s*:\s*(.*)$", re.IGNORECASE)
@@ -208,26 +210,65 @@ def plan(tickets: dict[str, dict], scope: set[str] | None) -> dict:
             result["now"].append(entry)
     for key in ("waiting", "needs_you"):
         result[key].sort(key=lambda e: (e["priority"], e["id"]))
-    result["contended"] = contended(work)
+    result["contended"] = contended(work, tickets, is_open)
     return result
 
 
-def contended(work: list[dict]) -> list[dict]:
-    """Files that CONTENDED_AT or more open tickets own, most owners first.
+def waits_on(tid: str, tickets: dict[str, dict], is_open: dict[str, bool]) -> set[str]:
+    """Every open ticket the given one waits on, directly or through others."""
+    found: set[str] = set()
+    todo = [tid]
+    while todo:
+        for dep in tickets[todo.pop()]["deps"]:
+            if is_open.get(dep, False) and dep not in found:
+                found.add(dep)
+                todo.append(dep)
+    return found
 
-    Every open ticket counts, ready or not: the owners of one file can only
-    run one at a time whenever they start.
+
+def contended(work: list[dict], tickets: dict[str, dict], is_open: dict[str, bool]) -> list[dict]:
+    """Files whose owners a split would free, the most freed first.
+
+    Every open ticket in scope counts, ready or not. `at_once` is the size
+    of the largest group of a file's owners in which none waits on another:
+    those could all run together if the file were split, and deps put the
+    rest in order anyway. A file is listed when that is CONTENDED_AT or more.
     """
     owners: dict[str, list[str]] = {}
     for ticket in work:
         for path in ticket["owns"]:
             owners.setdefault(path, []).append(ticket["id"])
-    found = [
-        {"file": path, "owners": sorted(ids)}
-        for path, ids in owners.items()
-        if len(ids) >= CONTENDED_AT
-    ]
-    return sorted(found, key=lambda e: (-len(e["owners"]), e["file"]))
+    found = []
+    for path, ids in owners.items():
+        if len(ids) < CONTENDED_AT:
+            continue
+        after = {tid: waits_on(tid, tickets, is_open) & set(ids) for tid in ids}
+        at_once = widest(ids, after)
+        if at_once >= CONTENDED_AT:
+            found.append({"file": path, "owners": sorted(ids), "at_once": at_once})
+    return sorted(found, key=lambda e: (-e["at_once"], e["file"]))
+
+
+def widest(ids: list[str], after: dict[str, set[str]]) -> int:
+    """The most of `ids` that can be picked with none waiting on another.
+
+    `after[x]` is every id that x waits on, directly or not. By Dilworth's
+    theorem the answer is the count of ids less the largest matching of
+    each id to one it waits on.
+    """
+    matched: dict[str, str] = {}
+
+    def place(tid: str, seen: set[str]) -> bool:
+        for dep in sorted(after[tid]):
+            if dep in seen:
+                continue
+            seen.add(dep)
+            if dep not in matched or place(matched[dep], seen):
+                matched[dep] = tid
+                return True
+        return False
+
+    return len(ids) - sum(place(tid, set()) for tid in sorted(ids))
 
 
 def line(entry: dict) -> str:
@@ -255,10 +296,13 @@ def render(result: dict) -> str:
     if result["contended"]:
         out.append(
             f"\nContended ({len(result['contended'])}): "
-            "owned by three or more tickets, which can only run one at a time"
+            "one at a time on this file, where a split would let several run at once"
         )
         for entry in result["contended"]:
-            out.append(f"  {entry['file']}  {len(entry['owners'])} tickets: {', '.join(entry['owners'])}")
+            out.append(
+                f"  {entry['file']}  {len(entry['owners'])} tickets, "
+                f"{entry['at_once']} could run at once: {', '.join(entry['owners'])}"
+            )
     if result["format"]:
         out.append(f"\nFormat ({len(result['format'])}): see 'Ticket format' in ~/.claude/tk.md")
         for entry in result["format"]:

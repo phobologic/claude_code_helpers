@@ -32,8 +32,8 @@ tk show-multi <ids>            # read every ticket you will hand out
 - **Format** lines: rewrite a ticket you will run into the full format first
   (`tk add-note` the Owns, Touches, criteria and check). An agent can only
   be as good as its brief, and Owns lines are what keep agents apart.
-- **Contended** lines name a file three or more tickets own: those run one
-  at a time. Tell the owner before starting how long the row is, and give
+- **Contended** lines name a file that three or more tickets own with no
+  dep order between them: those run one at a time. Tell the owner before starting how long the row is, and give
   the row to one agent, ticket after ticket, when the tickets are small.
 - Run the **Side by side now** tickets, at most four at once, fewer if
   the project's tests are heavy. Start **Hold** and **Waiting** tickets as
